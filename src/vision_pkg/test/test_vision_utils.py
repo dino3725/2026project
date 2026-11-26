@@ -5,8 +5,23 @@ from vision_pkg.vision_utils import Detection
 from vision_pkg.vision_utils import deproject_pixel
 from vision_pkg.vision_utils import get_detection_depth
 from vision_pkg.vision_utils import get_median_depth
+from vision_pkg.vision_utils import inference_size_for_target
 from vision_pkg.vision_utils import median_localization
 from vision_pkg.vision_utils import select_target_detection
+from vision_pkg.vision_utils import stable_duration_for_target
+
+
+def test_tissue_only_uses_small_inference_size():
+    assert inference_size_for_target(
+        ' tissue ', (736, 1280), (640, 640)) == (640, 640)
+    assert inference_size_for_target(
+        'coke', (736, 1280), (640, 640)) == (736, 1280)
+
+
+def test_tissue_only_uses_shorter_stability_duration():
+    assert stable_duration_for_target(' tissue ', 2.0, 0.5) == 0.5
+    for target in ('coke', 'vaseline', 'airpod'):
+        assert stable_duration_for_target(target, 2.0, 0.5) == 2.0
 
 
 def test_selects_highest_confidence_matching_detection():

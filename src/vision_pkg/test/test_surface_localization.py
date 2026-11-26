@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from vision_pkg.surface_localization import estimate_surface
+from vision_pkg.surface_localization import estimate_flat_top, estimate_surface
 from vision_pkg.surface_localization import LocalizationWindow
 from vision_pkg.vision_utils import deproject_pixel
 from vision_pkg.vision_utils import Detection
@@ -11,6 +11,24 @@ from vision_pkg.vision_utils import Detection
 
 K = (100., 100., 15., 15.)
 BOX = Detection('coke', 0.9, 1, 1, 29, 29)
+
+
+@pytest.mark.parametrize('raised', [True, False])
+def test_flat_top_checks_nearby_depth_before_using_known_height(raised):
+    """Reject a false detection on a flat support with no raised interior."""
+    image = np.full((140, 140), .33)
+    if raised:
+        image[44:96, 40:100] = .32
+    detection = Detection('airpod', .9, 40, 44, 100, 96)
+    inputs = (image, detection, 1., (330., 330., 70., 70.),
+              (0., 0., .4), (1., 0., 0., 0.), .07, .022, .059, .045)
+    if not raised:
+        with pytest.raises(ValueError, match='does not stand above'):
+            estimate_flat_top(*inputs)
+        return
+    optical, base = estimate_flat_top(*inputs)
+    assert optical == pytest.approx((0., 0., .308))
+    assert base == pytest.approx((0., 0., .092))
 
 
 def test_missing_center_preserves_selected_pixel_depth_correspondence():

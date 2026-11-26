@@ -28,13 +28,15 @@ from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, TransformException, TransformListener
 from ultralytics import YOLO
 
-from vision_pkg.surface_localization import estimate_surface
+from vision_pkg.surface_localization import estimate_flat_top, estimate_surface
 from vision_pkg.surface_localization import LocalizationWindow
 from vision_pkg.vision_utils import Detection
 from vision_pkg.vision_utils import deproject_pixel
 from vision_pkg.vision_utils import get_detection_depth
+from vision_pkg.vision_utils import inference_size_for_target
 from vision_pkg.vision_utils import median_localization
 from vision_pkg.vision_utils import select_target_detection
+from vision_pkg.vision_utils import stable_duration_for_target
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,16 @@ class VisionNode(Node):
 
         self.bridge = CvBridge()
         self.model = self.load_model(self.model_path)
+        # Letterbox to whole model strides without shrinking the camera image.
+        stride = int(np.max(np.asarray(
+            getattr(self.model.model, 'stride', 32))))
+        self.inference_tensor_size = tuple(
+            ((dimension + stride - 1) // stride) * stride
+            for dimension in self.inference_image_size
+        )
+        tissue_size = self.tissue_inference_image_size
+        tissue_size = ((tissue_size + stride - 1) // stride) * stride
+        self.tissue_inference_tensor_size = (tissue_size, tissue_size)
         self.class_names_by_id = self._normalize_model_names(
             self.model.names
         )
@@ -148,7 +160,8 @@ class VisionNode(Node):
             'Vision action server ready: '
             f'model={self.model_path}, '
             f'classes={sorted(self.available_classes)}, '
-            f'localization_mode={self.localization_mode}'
+            f'localization_mode={self.localization_mode}, '
+            f'YOLO input={self.inference_image_size[1]}x{self.inference_image_size[0]}'
         )
         self.get_logger().info(
             f'RGB={self.rgb_topic}, depth={self.depth_topic}, '
@@ -158,6 +171,8 @@ class VisionNode(Node):
     def _declare_parameters(self) -> None:
         self.declare_parameter('model_path', '')
         self.declare_parameter('confidence_threshold', 0.5)
+        self.declare_parameter('inference_image_size_hw', [720, 1280])
+        self.declare_parameter('tissue_inference_image_size', 640)
         self.declare_parameter(
             'rgb_topic',
             '/realsense/d435i/color/image_raw',
@@ -176,10 +191,12 @@ class VisionNode(Node):
         )
         self.declare_parameter('target_frame', 'base_link')
         self.declare_parameter('stable_detection_duration', 2.0)
+        self.declare_parameter('tissue_stable_detection_duration', 0.5)
         self.declare_parameter('recognition_timeout', 10.0)
         self.declare_parameter('depth_window_size', 7)
         self.declare_parameter('depth_scale', 0.001)
         self.declare_parameter('localization_mode', 'candidate')
+        self.declare_parameter('airpod_top_plane_audit', False)
         self.declare_parameter('observation_output_directory', '')
         self.declare_parameter('localization_max_gap_sec', 0.5)
         self.declare_parameter('localization_max_spread_m', 0.01)
@@ -195,6 +212,11 @@ class VisionNode(Node):
         self.confidence_threshold = float(
             self.get_parameter('confidence_threshold').value
         )
+        self.inference_image_size = tuple(
+            self.get_parameter('inference_image_size_hw').value
+        )
+        self.tissue_inference_image_size = int(
+            self.get_parameter('tissue_inference_image_size').value)
         self.rgb_topic = str(self.get_parameter('rgb_topic').value)
         self.depth_topic = str(self.get_parameter('depth_topic').value)
         self.camera_info_topic = str(
@@ -204,6 +226,9 @@ class VisionNode(Node):
         self.target_frame = str(self.get_parameter('target_frame').value)
         self.stable_detection_duration = float(
             self.get_parameter('stable_detection_duration').value
+        )
+        self.tissue_stable_detection_duration = float(
+            self.get_parameter('tissue_stable_detection_duration').value
         )
         self.recognition_timeout = float(
             self.get_parameter('recognition_timeout').value
@@ -216,6 +241,7 @@ class VisionNode(Node):
             self.get_parameter('observation_output_directory').value)
         self.localization_mode = str(
             self.get_parameter('localization_mode').value)
+        self.airpod_top_plane_audit = self.get_parameter('airpod_top_plane_audit').value
         self.localization_max_gap_sec = float(
             self.get_parameter('localization_max_gap_sec').value)
         self.localization_max_spread_m = float(
@@ -244,15 +270,30 @@ class VisionNode(Node):
             max_gap=self.localization_max_gap_sec,
             min_samples=max(2, self.min_valid_samples),
             max_spread_m=self.localization_max_spread_m)
+        LocalizationWindow(
+            duration=self.tissue_stable_detection_duration,
+            horizon=self.tissue_stable_detection_duration + 1.0,
+            max_gap=self.localization_max_gap_sec,
+            min_samples=max(2, self.min_valid_samples),
+            max_spread_m=self.localization_max_spread_m)
         if not self.model_path.strip():
             raise ValueError('model_path parameter must not be empty')
         if not 0.0 <= self.confidence_threshold <= 1.0:
             raise ValueError('confidence_threshold must be between 0 and 1')
+        if (len(self.inference_image_size) != 2
+                or min(self.inference_image_size) <= 0):
+            raise ValueError('inference_image_size_hw must contain positive height and width')
+        if self.tissue_inference_image_size <= 0:
+            raise ValueError('tissue_inference_image_size must be positive')
         if self.stable_detection_duration <= 0.0:
             raise ValueError('stable_detection_duration must be positive')
         if self.recognition_timeout <= self.stable_detection_duration:
             raise ValueError(
                 'recognition_timeout must exceed stable_detection_duration'
+            )
+        if self.recognition_timeout <= self.tissue_stable_detection_duration:
+            raise ValueError(
+                'recognition_timeout must exceed tissue_stable_detection_duration'
             )
         if self.depth_window_size < 1 or self.depth_window_size % 2 == 0:
             raise ValueError(
@@ -382,13 +423,20 @@ class VisionNode(Node):
         finally:
             self.reset_recognition_state()
 
+    def _required_stable_duration(self, target_class: str) -> float:
+        """Return the configured observation duration for one requested class."""
+        return stable_duration_for_target(
+            target_class, self.stable_detection_duration,
+            self.tissue_stable_detection_duration)
+
     def _run_recognition(self, goal_handle, target_class: str):
+        required_duration = self._required_stable_duration(target_class)
         started_at = time.monotonic()
         detected_at: Optional[float] = None
         detected_time = 0.0
         window = LocalizationWindow(
-            duration=self.stable_detection_duration,
-            horizon=self.stable_detection_duration + 1.0,
+            duration=required_duration,
+            horizon=required_duration + 1.0,
             max_gap=self.localization_max_gap_sec,
             min_samples=max(2, self.min_valid_samples),
             max_spread_m=self.localization_max_spread_m)
@@ -415,7 +463,7 @@ class VisionNode(Node):
                 return self._failure_result(
                     'Recognition timed out: '
                     f'valid detection time={detected_time:.2f}/'
-                    f'{self.stable_detection_duration:.2f}s, '
+                    f'{required_duration:.2f}s, '
                     f'position samples={len(samples)}/'
                     f'{self.min_valid_samples}; '
                     f'last error={last_observation_error}'
@@ -533,7 +581,7 @@ class VisionNode(Node):
             self._log_observation(observation, stable_time, len(samples))
 
             if (
-                stable_time >= self.stable_detection_duration
+                stable_time >= required_duration
                 and len(samples) >= self.min_valid_samples
                 and (self.localization_mode == 'legacy'
                      or candidate_values is not None)
@@ -625,7 +673,8 @@ class VisionNode(Node):
             observation.error = f'invalid depth: {exc}'
             return observation
 
-        if observation.depth_m is None and self.localization_mode == 'legacy':
+        top_audit = target_class == 'airpod' and self.airpod_top_plane_audit
+        if not top_audit and observation.depth_m is None and self.localization_mode == 'legacy':
             observation.error = 'invalid depth: no valid value in window'
             return observation
 
@@ -633,6 +682,10 @@ class VisionNode(Node):
             intrinsics = self._camera_intrinsics
         if intrinsics is None:
             observation.error = 'CameraInfo unavailable'
+            return observation
+
+        if top_audit:
+            self._audit_airpod_surface(observation, np.asarray(depth_image), depth_msg, intrinsics)
             return observation
 
         if self.localization_mode == 'candidate':
@@ -679,6 +732,35 @@ class VisionNode(Node):
             observation.error = f'TF unavailable: {exc}'
         return observation
 
+    def _audit_airpod_surface(self, observation, depth_image, depth_msg, intrinsics):
+        """Estimate AirPods XY at the nominal top height for recognition audit."""
+        try:
+            if (self.target_frame != 'base_link'
+                    or depth_msg.header.frame_id != self.camera_frame
+                    or observation.rgb_message.header.frame_id != self.camera_frame):
+                raise ValueError('Audit requires aligned optical frames and base_link')
+            optical = self.tf_buffer.lookup_transform(
+                self.target_frame, self.camera_frame, Time.from_msg(depth_msg.header.stamp),
+                timeout=Duration(seconds=self.tf_timeout)).transform
+            floor = self.tf_buffer.lookup_transform(
+                self.target_frame, 'base_footprint', Time(),
+                timeout=Duration(seconds=self.tf_timeout)).transform
+            t, q = optical.translation, optical.rotation
+            if depth_msg.encoding.upper() not in ('16UC1', '32FC1'):
+                raise ValueError('Unsupported depth encoding')
+            scale = self.depth_scale if depth_msg.encoding.upper() == '16UC1' else 1.
+            # Fixed 80 mm support and front-facing 59 x 45 x 22 mm case from B1.
+            observation.camera_point, observation.base_point = estimate_flat_top(
+                depth_image, observation.detection, scale,
+                (intrinsics.fx, intrinsics.fy, intrinsics.cx, intrinsics.cy),
+                (t.x, t.y, t.z), (q.x, q.y, q.z, q.w),
+                floor.translation.z + .08, .022, .059, .045)
+            observation.depth_m = observation.camera_point[2]
+            observation.surface_quality = 'source=airpod_nominal_top_plane; depth corroborated'
+        except (TransformException, ValueError) as exc:
+            observation.error = f'AirPods top-plane audit failed: {exc}'
+            observation.depth_m = None
+
     def _record_observation(self, observation, depth_msg):
         """
         Save the actual inference pair and image-time TF when opted in.
@@ -717,7 +799,10 @@ class VisionNode(Node):
                 'camera_to_base': None,
             }
             try:
-                tf_image = depth_msg if self.localization_mode == 'candidate' else rgb
+                top_audit = (observation.detection
+                             and observation.detection.class_name == 'airpod'
+                             and self.airpod_top_plane_audit)
+                tf_image = depth_msg if self.localization_mode == 'candidate' or top_audit else rgb
                 tf = self.tf_buffer.lookup_transform(
                     self.target_frame, self.camera_frame,
                     Time.from_msg(tf_image.header.stamp), timeout=Duration(seconds=0.))
@@ -744,6 +829,9 @@ class VisionNode(Node):
         prediction = self.model.predict(
             source=rgb_image,
             conf=self.confidence_threshold,
+            imgsz=inference_size_for_target(
+                target_class, self.inference_tensor_size,
+                self.tissue_inference_tensor_size),
             verbose=False,
         )[0]
         detections = []
@@ -835,7 +923,7 @@ class VisionNode(Node):
                 self._base_point_label(observation.base_point),
                 (
                     f'accumulated: {stable_time:.1f} / '
-                    f'{self.stable_detection_duration:.1f} s'
+                    f'{self._required_stable_duration(self.target_class):.1f} s'
                 ),
             ]
             self._draw_text_lines(image, labels, x1, max(20, y1 - 70))
@@ -932,10 +1020,11 @@ class VisionNode(Node):
         if now - self._last_detail_log_time < 1.0:
             return
         detection = observation.detection
+        required_duration = self._required_stable_duration(self.target_class)
         if detection is None:
             self.get_logger().info(
                 f'target not detected; accumulated={stable_time:.2f}/'
-                f'{self.stable_detection_duration:.1f}s'
+                f'{required_duration:.1f}s'
             )
         else:
             u, v = detection.center
@@ -947,7 +1036,7 @@ class VisionNode(Node):
                 f'camera={self._format_point(observation.camera_point)}; '
                 f'base={self._format_point(observation.base_point)}; '
                 f'accumulated={stable_time:.2f}/'
-                f'{self.stable_detection_duration:.2f}s; '
+                f'{required_duration:.2f}s; '
                 f'samples={sample_count}; error={observation.error or "none"}; '
                 f'mode={self.localization_mode}; {observation.surface_quality}'
             )

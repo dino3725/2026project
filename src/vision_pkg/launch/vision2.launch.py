@@ -30,6 +30,9 @@ def generate_launch_description():
 
     declared_arguments = [
         DeclareLaunchArgument(
+            'airpod_top_plane_audit',
+            default_value=str(defaults.get('airpod_top_plane_audit', False)).lower()),
+        DeclareLaunchArgument(
             'observation_output_directory',
             default_value=defaults.get('observation_output_directory', '')),
         DeclareLaunchArgument(
@@ -67,6 +70,8 @@ def generate_launch_description():
         output='screen',
         parameters=[config_path, {
             'model_path': model_path,
+            'airpod_top_plane_audit': ParameterValue(
+                LaunchConfiguration('airpod_top_plane_audit'), value_type=bool),
             'observation_output_directory': ParameterValue(
                 LaunchConfiguration('observation_output_directory'), value_type=str),
             'localization_mode': ParameterValue(

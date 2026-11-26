@@ -1,6 +1,8 @@
 vision_node:
   ros__parameters:
     confidence_threshold: 0.5
+    inference_image_size_hw: [720, 1280]
+    tissue_inference_image_size: 640
     rgb_topic: /realsense/d435i/color/image_raw
     depth_topic: /realsense/d435i/aligned_depth_to_color/image_raw
     camera_info_topic: /realsense/d435i/color/camera_info

@@ -4,6 +4,7 @@ import importlib
 import sys
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -37,6 +38,56 @@ def fake_node(module, mode, depth):
         transform_point_to_base=lambda p, _: (p[0] + .1, p[1], p[2]),
     )
     return node, rgb, depth_msg
+
+
+@pytest.mark.parametrize('target', ['airpod', 'coke', 'tissue', 'vaseline'])
+def test_detection_uses_configured_image_size(module, target):
+    """Use 640 for tissue and preserve the full input for other classes."""
+    predict = Mock(return_value=[SimpleNamespace(boxes=[])])
+    node = SimpleNamespace(
+        model=SimpleNamespace(predict=predict),
+        confidence_threshold=.5,
+        inference_tensor_size=(736, 1280),
+        tissue_inference_tensor_size=(640, 640),
+    )
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    assert module.VisionNode.find_target_detection(node, frame, target) is None
+
+    expected = (640, 640) if target == 'tissue' else (736, 1280)
+    assert predict.call_args.kwargs['imgsz'] == expected
+    assert predict.call_args.kwargs['source'] is frame
+
+
+def test_frontend_warms_after_each_image_size_switch(module, monkeypatch):
+    """A changed model input must be warm before recognition starts."""
+    fake_cuda = SimpleNamespace(is_available=lambda: False)
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(cuda=fake_cuda))
+    frontend = importlib.import_module('vision_pkg.vision_node2')
+    predict = Mock()
+    node = SimpleNamespace(
+        model=SimpleNamespace(predict=predict),
+        confidence_threshold=.5,
+        inference_tensor_size=(736, 1280),
+        tissue_inference_tensor_size=(640, 640),
+        _inference_warmup_lock=threading.Lock(),
+        _last_warmed_inference_size=None,
+        get_logger=Mock(return_value=Mock()),
+    )
+
+    try:
+        frontend.VisionNode2._ensure_inference_warmed_up(node, 'tissue')
+        frontend.VisionNode2._ensure_inference_warmed_up(node, 'tissue')
+        assert predict.call_count == 1
+        assert predict.call_args.kwargs['imgsz'] == (640, 640)
+        frontend.VisionNode2._ensure_inference_warmed_up(node, 'coke')
+        assert predict.call_count == 2
+        assert predict.call_args.kwargs['imgsz'] == (736, 1280)
+        frontend.VisionNode2._ensure_inference_warmed_up(node, 'tissue')
+        assert predict.call_count == 3
+        assert predict.call_args.kwargs['imgsz'] == (640, 640)
+    finally:
+        sys.modules.pop('vision_pkg.vision_node2', None)
 
 
 def test_candidate_propagates_actual_surface_ray_through_tf(module):
@@ -73,7 +124,8 @@ def test_unavailable_intrinsics_returns_failure(module):
     assert result.error == 'CameraInfo unavailable'
 
 
-def run_recognition(module, monkeypatch, detections, duplicate_stamps=False, latency=0.):
+def run_recognition(module, monkeypatch, detections, duplicate_stamps=False, latency=0.,
+                    target_class='coke'):
     """Exercise the action loop with a deterministic clock and synthetic images."""
     clock = SimpleNamespace(now=100., index=0)
     monkeypatch.setattr(module, 'time', SimpleNamespace(
@@ -113,6 +165,7 @@ def run_recognition(module, monkeypatch, detections, duplicate_stamps=False, lat
 
     node = SimpleNamespace(
         localization_mode='candidate', stable_detection_duration=.3,
+        tissue_stable_detection_duration=.1,
         localization_max_gap_sec=.5, localization_max_spread_m=.01,
         min_valid_samples=3, max_inference_rate_hz=100., recognition_timeout=2.,
         max_frame_age=.5, get_clock=lambda: SimpleNamespace(
@@ -124,8 +177,20 @@ def run_recognition(module, monkeypatch, detections, duplicate_stamps=False, lat
         _camera_stream_is_stale=lambda now: True,
         _success_result=success, _failure_result=lambda reason: reason)
     node._validate_frame_age = lambda msg: module.VisionNode._validate_frame_age(node, msg)
-    result = module.VisionNode._run_recognition(node, goal, 'coke')
+    node._required_stable_duration = lambda target: (
+        module.VisionNode._required_stable_duration(node, target))
+    result = module.VisionNode._run_recognition(node, goal, target_class)
     return outcome, result
+
+
+def test_tissue_uses_own_stability_duration_in_action(module, monkeypatch):
+    """Tissue can finish sooner while other targets keep the common duration."""
+    tissue, _ = run_recognition(
+        module, monkeypatch, [True] * 8, target_class='tissue')
+    coke, _ = run_recognition(
+        module, monkeypatch, [True] * 8, target_class='coke')
+    assert tissue.succeeded and coke.succeeded
+    assert tissue.finished_at < coke.finished_at
 
 
 def test_action_restarts_stability_after_brief_detection_loss(module, monkeypatch):

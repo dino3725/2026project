@@ -9,6 +9,20 @@ import numpy as np
 SUPPORTED_DEPTH_ENCODINGS = ('16UC1', '32FC1')
 
 
+def inference_size_for_target(target_class, default_size, tissue_size):
+    """Use the smaller square YOLO input only for a tissue request."""
+    if target_class.strip().lower() == 'tissue':
+        return tuple(tissue_size)
+    return tuple(default_size)
+
+
+def stable_duration_for_target(target_class, default_duration, tissue_duration):
+    """Use the tissue-specific recognition window only for tissue requests."""
+    if target_class.strip().lower() == 'tissue':
+        return tissue_duration
+    return default_duration
+
+
 @dataclass(frozen=True)
 class Detection:
     """Normalized object detection independent of a model implementation."""

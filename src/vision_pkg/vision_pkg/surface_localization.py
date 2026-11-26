@@ -21,6 +21,77 @@ class SurfaceEstimate:
     reason: str
 
 
+def estimate_flat_top(depth_image, detection, depth_scale, intrinsics,
+                      translation, quaternion, support_z, height, width, depth):
+    """Intersect the RGB center with a known top plane after depth checks."""
+    if (depth_image.ndim != 2 or not np.isfinite(
+            [*intrinsics, *translation, *quaternion, support_z, height, width, depth,
+             depth_scale, detection.x1, detection.y1, detection.x2, detection.y2]).all()
+            or min(*intrinsics[:2], height, width, depth, depth_scale) <= 0
+            or not np.isclose(np.linalg.norm(quaternion), 1., atol=1e-3)):
+        raise ValueError('Invalid top-plane geometry')
+    fx, fy, cx, cy = intrinsics
+    x, y, z, w = np.asarray(quaternion) / np.linalg.norm(quaternion)
+    rotation = np.array([
+        [1 - 2*(y*y + z*z), 2*(x*y - z*w), 2*(x*z + y*w)],
+        [2*(x*y + z*w), 1 - 2*(x*x + z*z), 2*(y*z - x*w)],
+        [2*(x*z - y*w), 2*(y*z + x*w), 1 - 2*(x*x + y*y)],
+    ])
+    origin = np.asarray(translation)
+    u, v = detection.center
+    ray = np.array([(u - cx)/fx, (v - cy)/fy, 1.])
+    world_ray = rotation @ ray
+    if world_ray[2] >= -0.1:
+        raise ValueError('Camera ray does not view the support from above')
+    distance = (support_z + height - origin[2]) / world_ray[2]
+    if not np.isfinite(distance) or distance <= 0:
+        raise ValueError('Expected top plane is behind the camera')
+    camera_point = ray * distance
+    center = origin + rotation @ camera_point
+    corners = center + np.array([[a*depth/2, b*width/2, 0.]
+                                 for a in (-1, 1) for b in (-1, 1)])
+    optical = (corners - origin) @ rotation
+    if np.any(optical[:, 2] <= 0):
+        raise ValueError('Expected object footprint is behind the camera')
+    projected = optical[:, :2] / optical[:, 2:] * [fx, fy]
+    observed_size = [detection.x2 - detection.x1, detection.y2 - detection.y1]
+    scale = np.asarray(observed_size) / np.ptp(projected, axis=0)
+    if not np.all((0.65 <= scale) & (scale <= 1.5)):
+        raise ValueError('Detection size disagrees with expected flat case')
+
+    image_h, image_w = depth_image.shape
+    x0, x1 = int(detection.x1), int(detection.x2)
+    y0, y1 = int(detection.y1), int(detection.y2)
+    inset_x, inset_y = (x1 - x0)//5, (y1 - y0)//5
+    if not (0 <= x0 < x1 <= image_w and 0 <= y0 < y1 <= image_h
+            and inset_x >= 4 and inset_y >= 4):
+        raise ValueError('Detection box has invalid dimensions')
+
+    def heights(left, top, right, bottom):
+        left, right = max(0, left), min(right, image_w)
+        top, bottom = max(0, top), min(bottom, image_h)
+        vv, uu = np.mgrid[top:bottom, left:right]
+        d = depth_image[top:bottom, left:right] * depth_scale
+        heights_z = origin[2] + d * (
+            rotation[2, 0]*(uu - cx)/fx + rotation[2, 1]*(vv - cy)/fy + rotation[2, 2])
+        return heights_z[np.isfinite(d) & (d > 0)]
+
+    bands = (
+        heights(x0 - inset_x, y0, x0 - 4, y1),
+        heights(x1 + 4, y0, x1 + inset_x, y1),
+        heights(x0, y0 - inset_y, x1, y0 - 4),
+        heights(x0, y1 + 4, x1, y1 + inset_y),
+    )
+    nearby = [float(np.median(band)) for band in bands if band.size >= 25]
+    nearby = [z for z in nearby if abs(z - support_z) <= .025]
+    if len(nearby) < 2:
+        raise ValueError('Support plane not corroborated by nearby depth')
+    interior = heights(x0 + inset_x, y0 + inset_y, x1 - inset_x, y1 - inset_y)
+    if interior.size < 25 or np.median(interior) - np.median(nearby) < .004:
+        raise ValueError('Case interior does not stand above nearby support depth')
+    return tuple(float(x) for x in camera_point), tuple(float(x) for x in center)
+
+
 def estimate_surface(
     depth_image, detection, encoding, depth_scale, intrinsics,
     window_size=7, cluster_gap_m=0.015, min_support_fraction=0.7,

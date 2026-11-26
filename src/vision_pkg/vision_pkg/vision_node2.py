@@ -22,6 +22,7 @@ from std_msgs.msg import Bool, Float32, String
 from vision_pkg.vision_node import FrameObservation
 from vision_pkg.vision_node import VisionNode
 from vision_pkg.vision_utils import Detection
+from vision_pkg.vision_utils import inference_size_for_target
 
 
 @dataclass(frozen=True)
@@ -54,7 +55,7 @@ class VisionNode2(VisionNode):
         self._window_available = True
         self._window_warning_logged = False
         self._inference_warmup_lock = threading.Lock()
-        self._inference_warmed_up = False
+        self._last_warmed_inference_size = None
         self._gesture_lock = threading.Lock()
         self._control_state = ''
         self._open_palm_detected = False
@@ -160,16 +161,19 @@ class VisionNode2(VisionNode):
 
     def _run_recognition(self, goal_handle, target_class: str):
         """Warm up CUDA once before the recognition timeout starts."""
-        self._ensure_inference_warmed_up()
+        self._ensure_inference_warmed_up(target_class)
         return super()._run_recognition(goal_handle, target_class)
 
-    def _ensure_inference_warmed_up(self) -> None:
-        """Initialize the selected inference backend once, on first command."""
-        if self._inference_warmed_up:
+    def _ensure_inference_warmed_up(self, target_class: str) -> None:
+        """Warm each requested model input shape before its recognition timer."""
+        inference_size = inference_size_for_target(
+            target_class, self.inference_tensor_size,
+            self.tissue_inference_tensor_size)
+        if inference_size == self._last_warmed_inference_size:
             return
 
         with self._inference_warmup_lock:
-            if self._inference_warmed_up:
+            if inference_size == self._last_warmed_inference_size:
                 return
 
             device = 0 if torch.cuda.is_available() else 'cpu'
@@ -180,19 +184,21 @@ class VisionNode2(VisionNode):
             )
             self.get_logger().info(
                 'Preparing YOLO inference backend before starting the '
-                f'recognition timeout: device={device_name}'
+                f'recognition timeout: target={target_class}, '
+                f'input={inference_size}, device={device_name}'
             )
             started_at = time.monotonic()
-            warmup_image = np.zeros((640, 640, 3), dtype=np.uint8)
+            warmup_image = np.zeros((*inference_size, 3), dtype=np.uint8)
             self.model.predict(
                 source=warmup_image,
                 conf=self.confidence_threshold,
                 device=device,
+                imgsz=inference_size,
                 verbose=False,
             )
             if device == 0:
                 torch.cuda.synchronize()
-            self._inference_warmed_up = True
+            self._last_warmed_inference_size = inference_size
             elapsed = time.monotonic() - started_at
             self.get_logger().info(
                 f'YOLO inference backend ready in {elapsed:.2f}s; '
@@ -397,7 +403,7 @@ class VisionNode2(VisionNode):
             self._base_point_label(snapshot.base_point),
             (
                 f'accumulated: {snapshot.stable_time:.1f} / '
-                f'{self.stable_detection_duration:.1f} s'
+                f'{self._required_stable_duration(snapshot.target_class):.1f} s'
             ),
         ]
         self._draw_text_lines(image, labels, x1, max(95, y1 - 70))

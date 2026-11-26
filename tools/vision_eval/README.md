@@ -67,6 +67,80 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1 \
 python3 -m pytest tools/vision_eval -q -p no:cacheprovider
 ```
 
+## 여러 자세의 관절 추종 보정 시험
+
+`arm_tracking_sweep.py`의 `--iterative-trial`은 빈 작업 공간에서 HOME을 거쳐
+인식·운반·접근 자세를 각각 두 번 시험한다. 팔을 실제로 움직이므로 상자와 물체를
+치우고 F710을 준비한다. 자세별로 4초간 기다린 뒤 현재 명령과 일치하는 신선한
+관절 피드백을 사용한다. 보정은 현재 명령에 남은 관절 오차를 더하고, MoveIt이
+경로를 새로 계획한다. 관절당 1회 최대 2°, 누적 최대 3°, 자세당 최대 3회다.
+오차가 늘거나 개선 폭이 작거나 피드백이 불안정하면 해당 자세의 보정을 끝낸다.
+
+```bash
+cd /home/fcsl/2026project
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+export ROS_DOMAIN_ID=37
+trial_dir="log/arm_tracking_iterative_$(date +%Y%m%d_%H%M%S)"
+python3 tools/vision_eval/arm_tracking_sweep.py "$trial_dir" --iterative-trial
+python3 tools/vision_eval/analyze_arm_tracking.py "$trial_dir/samples.jsonl" \
+  log/measured_model_20261111/measured.urdf "$trial_dir/report.json"
+```
+
+`report.json`의 `iterative_comparisons`에서 자세별 최대 관절 오차, 모델 끝점의
+위치 오차, 보정 횟수와 중단 이유를 비교한다. 끝점은 관절 피드백과 URDF의
+순기구학으로 계산한다. 이 시험은 빈 집게 전용이며 일반 파지 흐름과 분리돼 있다.
+
+`--home-repeat`은 매회 HOME에서 출발해 운반·접근을 각각 다섯 번 시험한다.
+`repeatability`에서 최종 관절 오차 0.5° 이하와 모델 끝점 오차 6mm 이하를
+함께 만족한 회차가 다섯 번 중 네 번 이상인 자세만 다른 시작 자세로 검증한다.
+`--lead-in-repeat approach`는 인식에서 접근으로, `--lead-in-repeat cargo`는
+접근에서 운반으로 각각 다섯 번 이동한다. 두 자세를 검증할 때는
+`--lead-in-repeat both`를 사용한다. 실행마다 새 로그 디렉터리를 지정한다.
+
+`--recognition-home-trial`은 기존 HOME→운반, HOME→접근, 접근→운반을 한 번씩
+다시 측정한 뒤 인식→HOME→접근을 다섯 번 검증한다. 보정은 접근 자세에
+도착한 뒤 기존 함수로 수행하고, 중간 HOME에서는 기준 동작을 사용한다.
+보고서의 `recognition_via_home_to_approach`를 기존 `recognition_to_approach`와
+비교한다. 표준 파지에서 사용할 때의 물체와 경로 간격은 별도 실물 검증이 필요하다.
+
+## 물체별 인식·파지 시험 기록
+
+일반 `eateded`의 비전 설정은 콜라·바세린·에어팟에 1280×720 입력
+(YOLO stride 여백을 포함한 추론 크기 1280×736)을 사용한다. 휴지 요청에는
+같은 카메라 영상으로 640×640 추론을 사용한다. 크기가 바뀌면
+인식 제한 시간이 시작되기 전에 해당 추론 크기를 준비한다. 이 전환은 실험용이며 휴지가
+모든 배치에서 검출된다는 뜻은 아니다.
+
+물체별 파지 시험에서 `control.log`의 `ARM_ARRIVAL` 행은 HOME, RECOGNITION,
+PREGRASP, PICK, RETREAT, CARGO 도착마다 네 관절의 명령각·피드백각·차이
+(실제값 − 명령값, 도 단위)를 JSON으로 남긴다. `telemetry.jsonl`에는
+`/arm_controller/controller_state`의 연속 desired/actual 값도 기록된다.
+이 값은 모터 관절 오차이며 손가락과 물체 사이의 실측 위치 오차가 아니다.
+
+에어팟 파지 자세는 아직 확정되지 않았다. 아래 접근 전용 시험은 하강·파지를
+실행하지 않는다. 콜라·바세린의 프로필 파지 결과와 휴지 인식 성공 여부를
+따로 기록하고, 물체는 한 번에 하나씩 상자에 둔다.
+
+## 에어팟 높은 접근 전용 시험
+
+이전 50mm 접근에서는 실제 손가락이 에어팟에 닿았다. `plan_airpod_top_down.py`의
+`--approach-clearance-mm 90 --approach-only`는 새 인식 결과를 기준으로 90mm 위의
+접근점만 계획한다. 관찰된 좌우 치우침을 현재 배치에서 시험할 때는
+`--approach-y-offset-mm -5`처럼 로봇 기준 Y 보정을 명시한다. 이 값은 다른
+배치의 확정 파지 보정값이 아니다. 접근점의 관절 한계 여유가 5° 미만이면
+계획을 거부한다. 계획을 `screen_airpod_trial.py`로 검사하고 계획·검사·URDF
+해시를 manifest에 저장한다. `run_airpod_reviewed_trial.py --approach-only
+--correct-approach`는 이 해시가 일치하고 모델 여유에서 샘플 간 이동 한계를 뺀 값이
+40mm를 넘을 때만 접근 서비스를 제공한다. 피드백 보정 경로도 같은 40mm 조건을
+매번 검사하며, 계획 끝점이 요청한 관절 목표와 0.3° 넘게 다르면 거부한다.
+관절 추종을 계속 고치다가 위치가 다시 나빠진 반복 결과를 반영해, 높은 접근점의
+모델 위치 오차가 5mm 이하이고 최대 관절 잔차가 1° 이하면 추가 보정을 멈춘다.
+두 잔차는 로그에 그대로 남긴다. `--approach-only`에서는 하강·그리퍼 닫기·상승 서비스가 생성되지
+않는다. 끝점 판정은 관절 피드백과 URDF에 따른 모델 오차이며, 손가락의 실제
+위치나 물체 좌표의 절대 정확도를 증명하지 않는다. 카메라 사각지대의 접촉 여부는
+현장에서 별도로 확인해야 한다.
+
 ## 카메라 장착 보정 준비
 
 ### 저장 자료로 자세별 오차 진단
