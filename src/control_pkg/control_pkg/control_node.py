@@ -1,5 +1,6 @@
 """Coordinate voice, joystick, vision, base, arm, and gripper control."""
 
+import json
 import math
 import threading
 import time
@@ -36,6 +37,8 @@ from control_pkg.command_protocol import DEFAULT_SUPPORTED_TARGETS
 from control_pkg.arm_arrival import joint_feedback_error, trajectory_endpoint
 from control_pkg.command_protocol import STOP_ACTION
 from control_pkg.command_protocol import validate_voice_command
+from control_pkg.grasp_profile import GraspProfile, profile_contact
+from control_pkg.grasp_profile import profile_tool_target
 from control_pkg.open_palm_gate import OpenPalmGate
 from control_pkg.task_state import TaskState, manual_drive_allowed
 
@@ -250,6 +253,11 @@ class ControlNode(Node):
         self.declare_parameter('grasp_position_threshold', -0.008)
         self.declare_parameter('pick_enabled', True)
         self.declare_parameter('pick_calibration_xyz_m', [0.02, 0.0, 0.0])
+        self.declare_parameter('grasp_target_mode', 'legacy')
+        self.declare_parameter('grasp_support_frame', 'base_footprint')
+        self.declare_parameter('grasp_support_height_m', 0.08)
+        self.declare_parameter('grasp_camera_frame', 'd435i_color_optical_frame')
+        self.declare_parameter('grasp_top_tolerance_m', 0.01)
         self.declare_parameter('pregrasp_offset_xyz_m', [0.0, 0.0, 0.05])
         self.declare_parameter('retreat_offset_xyz_m', [0.0, 0.0, 0.15])
         self.declare_parameter('move_group_name', 'arm')
@@ -323,6 +331,32 @@ class ControlNode(Node):
         self.pick_calibration = self._xyz_parameter(
             value('pick_calibration_xyz_m')
         )
+        self.grasp_target_mode = value('grasp_target_mode')
+        if self.grasp_target_mode not in ('legacy', 'profile'):
+            raise ValueError('grasp_target_mode must be legacy or profile')
+        self.grasp_support_frame = value('grasp_support_frame')
+        self.grasp_support_height = value('grasp_support_height_m')
+        self.grasp_camera_frame = value('grasp_camera_frame')
+        self.grasp_top_tolerance = value('grasp_top_tolerance_m')
+        if not (math.isfinite(self.grasp_support_height)
+                and self.grasp_support_height >= 0
+                and math.isfinite(self.grasp_top_tolerance)
+                and self.grasp_top_tolerance >= 0):
+            raise ValueError(
+                'Grasp support height and top tolerance must be finite and nonnegative')
+        self.grasp_profiles = {}
+        for target in self.supported_targets:
+            prefix = f'grasp_profiles.{target}'
+            shape = self.declare_parameter(f'{prefix}.shape', '').value
+            dimensions = self.declare_parameter(
+                f'{prefix}.width_depth_height_m', [0.0] * 3).value
+            ratio = self.declare_parameter(f'{prefix}.grasp_height_ratio', 0.5).value
+            tool_z_offset = self.declare_parameter(
+                f'{prefix}.tool_target_z_offset_m', 0.0).value
+            if shape or any(dimensions):
+                width, depth, height = self._xyz_parameter(dimensions)
+                self.grasp_profiles[target] = GraspProfile(
+                    shape, width, depth, height, ratio, tool_z_offset)
         self.pregrasp_offset = self._xyz_parameter(
             value('pregrasp_offset_xyz_m')
         )
@@ -636,6 +670,15 @@ class ControlNode(Node):
                 f'({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f}) m'
             )
 
+            targets = None
+            if self.grasp_target_mode == 'profile':
+                try:
+                    targets = self._profile_pick_targets(point, operation_id)
+                except (ValueError, TransformException) as exc:
+                    if self.pick_enabled:
+                        raise
+                    self.get_logger().warn(f'Grasp profile audit rejected target: {exc}')
+
             if not self.pick_enabled:
                 self.get_logger().warn(
                     'Pick motion skipped safely because pick_enabled=false. '
@@ -648,12 +691,15 @@ class ControlNode(Node):
                 return
 
             self._set_state(TaskState.PICKING, operation_id)
-            pick_point = self._add_xyz(point, self.pick_calibration)
-            pregrasp = self._add_xyz(pick_point, self.pregrasp_offset)
+            if targets is None:
+                pick_point = self._add_xyz(point, self.pick_calibration)
+                pregrasp = self._add_xyz(pick_point, self.pregrasp_offset)
+            else:
+                pick_point, pregrasp = targets
             self._send_gripper(self.gripper_open, operation_id, 'OPEN')
             self._send_cartesian_pose(pregrasp, operation_id, 'PREGRASP')
             self.get_logger().info(
-                f'Descending {self.pregrasp_offset[2] * 100.0:.1f} cm '
+                f'Descending {(pregrasp[2] - pick_point[2]) * 100.0:.1f} cm '
                 'from PREGRASP to PICK'
             )
             self._send_cartesian_pose(pick_point, operation_id, 'PICK')
@@ -685,6 +731,47 @@ class ControlNode(Node):
                 f'recognition/pick failed: {exc}',
                 auto_home=not isinstance(exc, ActionOutcomeUnknown),
             )
+
+    def _profile_pick_targets(self, point, operation_id):
+        """Compute nominal targets while the arm is at recognition."""
+        self._ensure_active(operation_id)
+        target = self.current_target_class
+        profile = self.grasp_profiles.get(target)
+        if profile is None:
+            self.get_logger().info(f'No grasp profile for {target}; using legacy offset')
+            return None
+
+        support = self.tf_buffer.lookup_transform(
+            self.base_frame, self.grasp_support_frame, Time())
+        support_z = support.transform.translation.z + self.grasp_support_height
+        camera_xy = (0.0, 0.0)
+        if profile.shape != 'flat_top':
+            camera = self.tf_buffer.lookup_transform(
+                self.base_frame, self.grasp_camera_frame, Time())
+            stamp = camera.header.stamp
+            stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+            age = (self.get_clock().now().nanoseconds - stamp_ns) / 1e9
+            if stamp_ns <= 0 or not 0 <= age <= self.arrival_max_age:
+                raise ValueError('Camera transform is stale')
+            camera_xy = camera.transform.translation.x, camera.transform.translation.y
+
+        contact = profile_contact(profile, point, camera_xy, support_z,
+                                  self.grasp_top_tolerance)
+        pick = profile_tool_target(profile, contact)
+        # The nominal model TCP is only 0.4 mm from end_effector_link.
+        # Use the nominal contact directly with the existing position-only IK.
+        box_to_top = support_z + profile.height_m
+        pregrasp = self._add_xyz((*pick[:2], box_to_top), self.pregrasp_offset)
+        if pregrasp[2] <= box_to_top:
+            raise ValueError('Profile pregrasp Z must be above the object top')
+        legacy = self._add_xyz(point, self.pick_calibration)
+        self._ensure_active(operation_id)
+        self.get_logger().info(
+            f'Grasp profile {target} ({profile.shape}): surface={point}, '
+            f'support_z={support_z:.4f}, legacy_pick={legacy}, '
+            f'profile_contact={contact}, profile_pick={pick}, '
+            f'profile_pregrasp={pregrasp} [m]')
+        return pick, pregrasp
 
     def _release_sequence(self, operation_id: int) -> None:
         try:
@@ -854,6 +941,19 @@ class ControlNode(Node):
                     stable_since = now
                 elif now - stable_since >= self.arrival_stable:
                     self._ensure_active(operation_id)
+                    self.get_logger().info(
+                        'ARM_ARRIVAL ' + json.dumps({
+                            'phase': label,
+                            'commanded_deg': [
+                                round(math.degrees(value), 3)
+                                for value in expected],
+                            'measured_deg': [
+                                round(math.degrees(value), 3)
+                                for value in actual],
+                            'error_deg': [
+                                round(math.degrees(measured - commanded), 3)
+                                for commanded, measured in zip(expected, actual)],
+                        }, separators=(',', ':')))
                     return
             previous_stamp = stamp
             self._sleep_cancelable(0.05, operation_id)
@@ -1269,7 +1369,7 @@ class ControlNode(Node):
         deadline = time.monotonic() + duration
         while time.monotonic() < deadline:
             self._ensure_active(operation_id)
-            time.sleep(min(0.02, deadline - time.monotonic()))
+            time.sleep(max(0.0, min(0.02, deadline - time.monotonic())))
 
     def _ensure_active(self, operation_id: int) -> None:
         with self._lock:

@@ -27,7 +27,33 @@ control_node:
     # Initial low-speed Pick trial values. Calibrate XYZ on the real robot.
     pick_enabled: true
     pick_calibration_xyz_m: [0.02, 0.0, 0.0]  # 2 cm farther along base_link X
-    pregrasp_offset_xyz_m: [0.0, 0.0, 0.05]  # descend 5 cm
+    # Use measured object-specific targets in normal operation.
+    # Set to legacy to restore the former +2 cm base-X target.
+    grasp_target_mode: profile
+    grasp_support_frame: base_footprint
+    grasp_support_height_m: 0.08  # Robot and box stand on the same plane.
+    grasp_camera_frame: d435i_color_optical_frame
+    grasp_top_tolerance_m: 0.01  # Initial observed top-height window for AirPods.
+    # Measured width, front-to-back depth, height in metres.
+    grasp_profiles:
+      coke:
+        shape: cylinder
+        width_depth_height_m: [0.053, 0.053, 0.134]
+        grasp_height_ratio: 0.95  # 6.7 mm below the rim.
+      tissue:
+        shape: cylinder
+        width_depth_height_m: [0.049, 0.049, 0.096]
+        grasp_height_ratio: 0.8  # Nominal contact 19.2 mm below the top.
+        tool_target_z_offset_m: 0.03  # Raise the tool origin for the lower fingers.
+      vaseline:
+        shape: front_face  # Upright, front face toward the robot.
+        width_depth_height_m: [0.058, 0.034, 0.056]
+        grasp_height_ratio: 0.5
+      airpod:
+        shape: flat_top  # Lying flat, observation on the top face.
+        width_depth_height_m: [0.059, 0.045, 0.022]
+        grasp_height_ratio: 0.8  # 4.4 mm below the top.
+    pregrasp_offset_xyz_m: [0.0, 0.0, 0.05]  # above legacy pick point or profile object top
     retreat_offset_xyz_m: [0.0, 0.0, 0.15]   # maximum requested lift; partial paths are used
 
     move_group_name: arm

@@ -1,5 +1,6 @@
 """Verify arrival gates without moving hardware or starting a ROS node."""
 
+import json
 import math
 import threading
 from types import SimpleNamespace
@@ -136,12 +137,17 @@ def test_success_flag_does_not_override_feedback_failure(monkeypatch, kind):
     'HOME', 'RECOGNITION', 'PREGRASP', 'PICK', 'RETREAT', 'CARGO',
 ])
 def test_deviation_continues_without_warning(monkeypatch, label):
-    """Joint and Cartesian deviations do not block or emit warnings."""
+    """Record per-joint errors without blocking or warning on deviation."""
     node, clock = harness(monkeypatch, actual=[0, 0.08, 0.04, 0],
                           tool_error=0.021)
     ControlNode._verify_arm_arrival(node, [0] * 4, 1, label, (0, 0, 0))
     assert clock[0] < node.arrival_timeout
-    node.get_logger.assert_not_called()
+    logged = node.get_logger.return_value.info.call_args.args[0]
+    assert logged.startswith('ARM_ARRIVAL ')
+    record = json.loads(logged.removeprefix('ARM_ARRIVAL '))
+    assert record['phase'] == label
+    assert record['error_deg'][1] == pytest.approx(math.degrees(0.08), abs=.001)
+    node.get_logger.return_value.warn.assert_not_called()
 
 
 def test_stop_cancels_arrival_wait(monkeypatch):
@@ -170,7 +176,7 @@ def test_failed_arrival_prevents_descent_close_and_automatic_home():
         _send_joint_pose=Mock(), _sleep_cancelable=Mock(), _set_state=Mock(),
         _find_object=Mock(return_value=SimpleNamespace(x=0.25, y=0.0, z=0.15)),
         _lock=threading.RLock(), get_logger=Mock(return_value=Mock()),
-        pick_enabled=True, pick_calibration=(0.02, 0, 0),
+        pick_enabled=True, pick_calibration=(0.02, 0, 0), grasp_target_mode='legacy',
         pregrasp_offset=(0, 0, 0.05), _add_xyz=ControlNode._add_xyz,
         gripper_open=0.019, _send_gripper=Mock(),
         _send_cartesian_pose=Mock(side_effect=ArmArrivalUnverified('bad arrival')),
@@ -201,3 +207,17 @@ def test_cartesian_arrival_uses_planned_reference_not_optional_execution_history
         _verify_trajectory_arrival=Mock(), get_logger=Mock(return_value=Mock()))
     ControlNode._send_cartesian_pose(node, (0.25, 0.0, 0.2), 1, 'PREGRASP')
     assert node._verify_trajectory_arrival.call_args.args[0] is planned.joint_trajectory
+
+
+def test_cancelable_sleep_handles_deadline_crossed_between_clock_reads(monkeypatch):
+    """A scheduling delay between clock reads must not abort the operation."""
+    import control_pkg.control_node as control_node
+
+    clock = iter([0.0, 0.99, 1.01, 1.02])
+    sleeper = Mock()
+    monkeypatch.setattr(control_node.time, 'monotonic', lambda: next(clock))
+    monkeypatch.setattr(control_node.time, 'sleep', sleeper)
+    node = SimpleNamespace(_ensure_active=Mock())
+    ControlNode._sleep_cancelable(node, 1.0, 7)
+    sleeper.assert_called_once_with(0.0)
+    node._ensure_active.assert_called_once_with(7)

@@ -70,6 +70,17 @@ SSH 재접속 후에도 실행을 유지할 목적이면 사용자가 `tmux` 세
 `telemetry.jsonl`에는 관절별 목표·실제 각도·속도와 로봇이 보고한 배터리 전압을
 기록한다. 어댑터를 사용할 때도 토픽의 필드 이름은 battery이다. 전원 공급 장치의
 출력 전류나 각 모터 단자 전압을 직접 측정한 값은 아니다.
+일반 `eateded`는 물체별 파지 프로필(`grasp_target_mode=profile`)을 사용한다.
+콜라·휴지·바세린·에어팟은 `control.yaml`의 개별 형상·높이 설정으로 집고,
+에어팟에는 윗면 좌표 계산을 적용한다. 기존 `+2 cm` 방식이 필요하면
+`control.yaml`의 `grasp_target_mode`를 `legacy`로 되돌릴 수 있다.
+휴지 인식의 유효 좌표 유지 기준은 0.5초이고, 다른 세 물체는 2.0초다.
+휴지도 최소 10개 유효 좌표와 깊이·흔들림 검사는 그대로 통과해야 한다.
+`./eateded --grasp-profile-trial`은 같은 파지 설정으로 실행하면서 진단용
+RGB-D 관측을 로그에 추가 저장한다. `control.log`의 `ARM_ARRIVAL`에는 자세별 네 관절의 명령각,
+도착각, 오차가 기록된다. `python3 tools/vision_eval/summarize_pick_trial.py
+<실행 로그 폴더>/control.log`로 요약할 수 있다. 이는 관절 피드백 오차이며
+손가락과 물체 사이의 실측 오차는 아니다.
 OpenCV/RViz 창은 열지 않는다. `/vision/debug_image` 토픽은 유지되어
 같은 ROS 네트워크의 노트북에서 별도 영상 뷰어로 볼 수 있다.
 

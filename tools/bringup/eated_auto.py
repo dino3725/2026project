@@ -22,7 +22,8 @@ MANAGED_NODES = {
 }
 
 
-def stages(audit_directory=None, reviewed_approach_plan=None):
+def stages(audit_directory=None, reviewed_approach_plan=None,
+           profile_trial_directory=None):
     """Keep manual-drive startup after control has finished HOME."""
     commands = [
         ('joy', ['ros2', 'run', 'joy', 'joy_node', '--ros-args',
@@ -46,9 +47,19 @@ def stages(audit_directory=None, reviewed_approach_plan=None):
             if name == 'vision':
                 command.extend([
                     f'observation_output_directory:={audit_directory / "observations"}',
+                    'airpod_top_plane_audit:=true',
                     'localization_mode:=legacy'])
             if name == 'control':
                 command.append(f'config_file:={audit_directory / "control_audit.yaml"}')
+    if profile_trial_directory is not None:
+        for name, command in commands:
+            if name == 'vision':
+                command.extend([
+                    f'observation_output_directory:={profile_trial_directory / "observations"}',
+                    'airpod_top_plane_audit:=true'])
+            if name == 'control':
+                command.append(
+                    f'config_file:={profile_trial_directory / "control_profile_trial.yaml"}')
     if reviewed_approach_plan is not None:
         import hashlib
         path = Path(reviewed_approach_plan).resolve()
@@ -64,12 +75,24 @@ def stages(audit_directory=None, reviewed_approach_plan=None):
 
 
 def write_audit_config(directory):
-    """Disable Pick for operator-triggered recognition and leave all poses intact."""
+    """Audit profile targets with Pick disabled and existing poses."""
     import yaml
     source = WORKSPACE / 'src/control_pkg/config/control.yaml'
     config = yaml.safe_load(source.read_text())
     config['control_node']['ros__parameters']['pick_enabled'] = False
+    config['control_node']['ros__parameters']['grasp_target_mode'] = 'profile'
     (directory / 'control_audit.yaml').write_text(yaml.safe_dump(config))
+
+
+def write_profile_trial_config(directory):
+    """Record the measured grasp configuration used for a trial run."""
+    import yaml
+    source = WORKSPACE / 'src/control_pkg/config/control.yaml'
+    config = yaml.safe_load(source.read_text())
+    parameters = config['control_node']['ros__parameters']
+    parameters['grasp_target_mode'] = 'profile'
+    parameters['pick_enabled'] = True
+    (directory / 'control_profile_trial.yaml').write_text(yaml.safe_dump(config))
 
 
 def child_environment(name):
@@ -367,7 +390,9 @@ def main():
                         help='단계별 준비 제한 시간(초, 기본 90)')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--recognition-audit', action='store_true',
-                        help='인식 기록만 수행: Pick 비활성, HOME/인식 자세 이동은 있음')
+                      help='인식 기록만 수행: Pick 비활성, HOME/인식 자세 이동은 있음')
+    mode.add_argument('--grasp-profile-trial', action='store_true',
+                      help='이번 실행만 물체별 파지 프로필로 Pick 시험')
     mode.add_argument('--reviewed-approach-plan', type=Path,
                       help='검토한 접근 전용 계획: 시작 시 대기, 명시적 서비스로 1회 실행')
     args = parser.parse_args()
@@ -376,7 +401,9 @@ def main():
     if args.dry_run:
         import shlex
         audit = WORKSPACE / 'log/AUDIT_RUN' if args.recognition_audit else None
-        for name, command in stages(audit, args.reviewed_approach_plan):
+        profile = (WORKSPACE / 'log/PROFILE_TRIAL_RUN'
+                   if args.grasp_profile_trial else None)
+        for name, command in stages(audit, args.reviewed_approach_plan, profile):
             print(f'{name}: {shlex.join(command)}')
         print('command/state: 위 터미널과 monitor.log에 통합 표시')
         print('control: 접근 서비스 대기' if args.reviewed_approach_plan else
@@ -396,6 +423,8 @@ def main():
     directory.mkdir()
     if args.recognition_audit:
         write_audit_config(directory)
+    if args.grasp_profile_trial:
+        write_profile_trial_config(directory)
     processes = Processes(directory)
     observer = None
     result = 0
@@ -443,8 +472,11 @@ def main():
             preflight(observer)
             if args.recognition_audit:
                 report('인식 기록 모드: 물체 인식 후 집지 않고 HOME으로 복귀합니다.')
+            if args.grasp_profile_trial:
+                report('프로필 파지 시험: 물체 인식 후 실제 팔·집게를 움직입니다.')
             for name, command in stages(directory if args.recognition_audit else None,
-                                        args.reviewed_approach_plan):
+                                        args.reviewed_approach_plan,
+                                        directory if args.grasp_profile_trial else None):
                 # Do not start HOME with stale or pressed joystick inputs.
                 if name == 'control':
                     wait_ready('joy', observer, processes, args.timeout)

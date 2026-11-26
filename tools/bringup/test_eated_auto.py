@@ -13,11 +13,13 @@ import eated_auto as auto
 
 
 def test_audit_is_opt_in_and_does_not_change_poses(tmp_path):
-    """Audit mode records legacy inference and disables only Pick."""
+    """Audit mode records legacy inference and compares targets without Pick."""
     import yaml
     normal = dict(auto.stages())
     audit = dict(auto.stages(tmp_path))
     assert 'localization_mode:=legacy' in audit['vision']
+    assert 'airpod_top_plane_audit:=true' in audit['vision']
+    assert 'airpod_top_plane_audit:=true' not in normal['vision']
     assert not any('observation_output' in arg for arg in normal['vision'])
     assert audit['hardware'] == normal['hardware']
     auto.write_audit_config(tmp_path)
@@ -25,7 +27,46 @@ def test_audit_is_opt_in_and_does_not_change_poses(tmp_path):
         (auto.WORKSPACE / 'src/control_pkg/config/control.yaml').read_text())
     actual = yaml.safe_load((tmp_path / 'control_audit.yaml').read_text())
     expected['control_node']['ros__parameters']['pick_enabled'] = False
+    expected['control_node']['ros__parameters']['grasp_target_mode'] = 'profile'
     assert actual == expected
+
+
+def test_normal_bringup_uses_profiles_and_airpod_top_surface():
+    """The standard launch reads the same profile and AirPods settings as trials."""
+    import yaml
+    normal = dict(auto.stages())
+    assert not any('control_profile_trial' in arg for arg in normal['control'])
+    assert 'airpod_top_plane_audit:=true' not in normal['vision']
+    control = yaml.safe_load(
+        (auto.WORKSPACE / 'src/control_pkg/config/control.yaml').read_text()
+    )['control_node']['ros__parameters']
+    vision = yaml.safe_load(
+        (auto.WORKSPACE / 'src/vision_pkg/config/vision2.yaml').read_text()
+    )['vision_node2']['ros__parameters']
+    assert control['pick_enabled'] is True
+    assert control['grasp_target_mode'] == 'profile'
+    assert set(control['grasp_profiles']) == set(control['supported_targets'])
+    assert control['grasp_profiles']['tissue']['tool_target_z_offset_m'] == 0.03
+    assert vision['airpod_top_plane_audit'] is True
+
+
+def test_profile_trial_records_same_targets_as_normal_config(tmp_path):
+    """A supervised trial adds observations without changing grasp targets."""
+    import yaml
+    normal = dict(auto.stages())
+    trial = dict(auto.stages(profile_trial_directory=tmp_path))
+    assert normal['hardware'] == trial['hardware']
+    assert not any('control_profile_trial' in arg for arg in normal['control'])
+    assert f'config_file:={tmp_path / "control_profile_trial.yaml"}' in trial['control']
+    assert any('observation_output_directory' in arg for arg in trial['vision'])
+    assert 'airpod_top_plane_audit:=true' in trial['vision']
+    auto.write_profile_trial_config(tmp_path)
+    source = yaml.safe_load(
+        (auto.WORKSPACE / 'src/control_pkg/config/control.yaml').read_text())
+    result = yaml.safe_load((tmp_path / 'control_profile_trial.yaml').read_text())
+    source['control_node']['ros__parameters']['grasp_target_mode'] = 'profile'
+    source['control_node']['ros__parameters']['pick_enabled'] = True
+    assert result == source
 
 
 def test_shutdown_publishes_one_stop_even_with_busy_callbacks(monkeypatch):
