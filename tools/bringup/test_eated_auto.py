@@ -12,6 +12,18 @@ import pytest
 import eated_auto as auto
 
 
+def test_pose_estimator_pumps_ros_while_child_runs():
+    """Feedback callbacks can run before the scan matcher exits."""
+    callbacks = []
+
+    def on_wait():
+        callbacks.append('joy')
+        time.sleep(.005)
+
+    auto.run_pose_estimator([sys.executable, '-c', 'import time; time.sleep(.08)'], on_wait)
+    assert len(callbacks) >= 2
+
+
 def test_audit_is_opt_in_and_does_not_change_poses(tmp_path):
     """Audit mode records legacy inference and compares targets without Pick."""
     import yaml
@@ -150,7 +162,7 @@ def test_cleanup_continues_after_one_failure(tmp_path):
 
     processes.stop = stop
     errors = processes.close()
-    assert order == ['joystick', 'control', 'vision', 'camera',
+    assert order == ['joystick', 'control', 'navigation', 'mux', 'vision', 'camera',
                      'moveit', 'hardware', 'joy']
     assert len(errors) == 1
 

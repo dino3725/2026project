@@ -7,6 +7,7 @@ class TaskState(str, Enum):
     """Top-level pick-and-place state."""
 
     IDLE = 'IDLE'
+    DRIVE_TO_PICKUP = 'DRIVE_TO_PICKUP'
     MOVE_TO_RECOGNITION = 'MOVE_TO_RECOGNITION'
     VISION_SEARCH = 'VISION_SEARCH'
     PICKING = 'PICKING'

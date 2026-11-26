@@ -1,4 +1,4 @@
-"""Prepare Nav2 without activation or a connection to the wheel command topic."""
+"""Prepare Nav2 with velocity output isolated from the wheel command topic."""
 
 import atexit
 from pathlib import Path
@@ -71,6 +71,7 @@ def prepare_nav2(context):
         FindPackageShare('turtlebot3_manipulation_navigation2'), 'param', 'turtlebot3.yaml',
     ]))
     mask_arg = LaunchConfiguration('keepout_mask', default='auto').perform(context)
+    autostart = LaunchConfiguration('autostart', default='false').perform(context)
     automatic = mask_arg == 'auto'
     mask = (map_file.with_name(map_file.stem + '_keepout.yaml') if automatic
             else Path(mask_arg).expanduser())
@@ -87,7 +88,7 @@ def prepare_nav2(context):
             launch_arguments={
                 'map': str(map_file.resolve()), 'params_file': params,
                 'use_sim_time': 'false', 'slam': 'False',
-                'autostart': 'false', 'use_composition': 'False',
+                'autostart': autostart, 'use_composition': 'False',
                 'use_namespace': 'false', 'namespace': '',
                 'use_respawn': 'false',
             }.items()),
@@ -95,9 +96,10 @@ def prepare_nav2(context):
 
 
 def generate_launch_description():
-    """Expose only the map; activation and wheel routing require later integration."""
+    """Leave Nav2 inactive by default and always isolate wheel routing."""
     return LaunchDescription([
         DeclareLaunchArgument('map', description='Existing saved map YAML'),
+        DeclareLaunchArgument('autostart', default_value='false'),
         DeclareLaunchArgument('keepout_mask', default_value='auto',
                               description='Mask YAML or auto for <map stem>_keepout.yaml'),
         DeclareLaunchArgument('params_file', default_value=PathJoinSubstitution([

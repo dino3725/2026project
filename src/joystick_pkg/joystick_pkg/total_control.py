@@ -18,6 +18,8 @@ class TotalControl(Node):
         self.declare_parameter('release_button_index', 1)
         self.declare_parameter('home_button_index', 2)
         self.declare_parameter('emergency_button_index', 3)
+        self.silent_when_disabled = self.declare_parameter(
+            'silent_when_disabled', False).value
         self.recognition_button_index = int(
             self.get_parameter('recognition_button_index').value
         )
@@ -218,6 +220,8 @@ class TotalControl(Node):
             self.target_linear = 0.0
             self.target_angular = 0.0
 
+        if not self.manual_drive_enabled and self.silent_when_disabled:
+            return
         if not self.manual_drive_enabled or self.neutral_required:
             self.stop_base()
             return

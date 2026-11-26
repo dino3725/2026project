@@ -2,6 +2,10 @@
 map: lab_20261118_145438.yaml
 frame_id: map
 waypoints:
+  waiting:
+    x: 0.658579
+    y: -0.079333
+    yaw: 0.026127
   delivery:
     x: 0.608839
     y: 0.190239

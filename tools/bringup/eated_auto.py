@@ -19,11 +19,16 @@ MANAGED_NODES = {
     'joy_node', 'total_control_node', 'control_node',
     'measurement_control', 'calibration_control',
     'd435i_mount_tf_publisher', 'eated_auto_monitor',
+    'twist_mux', 'amcl', 'map_server', 'bt_navigator',
 }
+PICKUP_MAP = WORKSPACE / 'maps/lab_20261118_145438.yaml'
+PICKUP_WAYPOINTS = PICKUP_MAP.with_name(PICKUP_MAP.stem + '_waypoints.yaml')
+AUTO_LINEAR_LIMIT_M_S = 0.18
+AUTO_ANGULAR_LIMIT_RAD_S = 0.32
 
 
 def stages(audit_directory=None, reviewed_approach_plan=None,
-           profile_trial_directory=None):
+           profile_trial_directory=None, pickup_directory=None, navigation_map=PICKUP_MAP):
     """Keep manual-drive startup after control has finished HOME."""
     commands = [
         ('joy', ['ros2', 'run', 'joy', 'joy_node', '--ros-args',
@@ -71,7 +76,92 @@ def stages(audit_directory=None, reviewed_approach_plan=None,
                      '-p', f'reviewed_plan_path:={path}',
                      '-p', f'reviewed_plan_sha256:={digest}'] if name == 'control' else command)
                     for name, command in commands]
+    if pickup_directory is not None:
+        navigation = WORKSPACE / 'src/eated_navigation/config'
+        control = WORKSPACE / 'src/control_pkg/config/control.yaml'
+        commands[5:7] = [
+            ('mux', ['ros2', 'run', 'twist_mux', 'twist_mux', '--ros-args',
+                     '--params-file', str(navigation / 'pickup_mux.yaml'),
+                     '-r', '/cmd_vel_out:=/cmd_vel']),
+            ('navigation', ['ros2', 'launch', 'eated_navigation', 'nav2_standby.launch.py',
+                            f'map:={navigation_map}', 'autostart:=true',
+                            f'params_file:={pickup_directory / "pickup_nav2.yaml"}']),
+            ('control', [sys.executable, str(WORKSPACE / 'tools/bringup/pickup_control.py'),
+                         '--ros-args', '--params-file', str(control), '--params-file',
+                         str(pickup_directory / 'pickup_control.yaml'),
+                         '-r', '/cmd_vel:=/navigation/pickup_stop']),
+            ('joystick', commands[6][1] + [
+                '--ros-args', '-p', 'silent_when_disabled:=true',
+                '-r', '/cmd_vel:=/navigation/joystick']),
+        ]
     return commands
+
+
+def run_pose_estimator(command, on_wait=None):
+    """Keep consuming ROS feedback during the lidar scan match."""
+    if on_wait is None:
+        subprocess.run(command, check=True, timeout=30, stdout=subprocess.DEVNULL)
+        return
+    process = subprocess.Popen(command, stdout=subprocess.DEVNULL)
+    deadline = time.monotonic() + 30
+    try:
+        while process.poll() is None:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(command, 30)
+            on_wait()
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+
+
+def prepare_pickup(directory, navigation_map=PICKUP_MAP, on_wait=None):
+    """Confirm placement against lidar before seeding AMCL at the waiting waypoint."""
+    import math
+    import yaml
+
+    waypoint_file = navigation_map.with_name(navigation_map.stem + '_waypoints.yaml')
+    if not navigation_map.with_name(navigation_map.stem + '_keepout.yaml').is_file():
+        raise ValueError('Navigation map requires a matching keepout mask')
+    route = yaml.safe_load(waypoint_file.read_text())
+    if route['frame_id'] != 'map' or route['map'] != navigation_map.name:
+        raise ValueError('Waypoint file does not match the pickup map')
+    poses = {
+        name: [float(route['waypoints'][name][axis]) for axis in ('x', 'y', 'yaw')]
+        for name in ('waiting', 'pickup')
+    }
+    if not all(math.isfinite(value) for pose in poses.values() for value in pose):
+        raise ValueError('Non-finite pickup waypoint')
+    estimate_path = directory / 'waiting_pose_estimate.json'
+    waiting = poses['waiting']
+    run_pose_estimator([
+        sys.executable, str(WORKSPACE / 'tools/navigation/estimate_waiting_pose.py'),
+        '--map', str(navigation_map), '--output', str(estimate_path),
+        '--near', *map(str, waiting),
+    ], on_wait)
+    match = json.loads(estimate_path.read_text())['best']
+    yaw_delta = match['yaw'] - waiting[2]
+    if (math.dist((match['x'], match['y']), waiting[:2]) > 0.15
+            or abs(math.atan2(math.sin(yaw_delta), math.cos(yaw_delta))) > 0.20):
+        raise RuntimeError('라이다 위치가 등록된 대기 위치·방향과 일치하지 않습니다.')
+    nav = yaml.safe_load(
+        (WORKSPACE / 'src/eated_navigation/config/lab_home_nav2.yaml').read_text())
+    nav['amcl']['ros__parameters'].update(
+        set_initial_pose=True,
+        initial_pose=dict(x=match['x'], y=match['y'], yaw=match['yaw'], z=0.0))
+    nav['controller_server']['ros__parameters']['FollowPath'].update(
+        max_speed_xy=AUTO_LINEAR_LIMIT_M_S,
+        max_vel_x=AUTO_LINEAR_LIMIT_M_S,
+        max_vel_theta=AUTO_ANGULAR_LIMIT_RAD_S)
+    nav['velocity_smoother']['ros__parameters'].update(
+        max_velocity=[AUTO_LINEAR_LIMIT_M_S, 0.0, AUTO_ANGULAR_LIMIT_RAD_S],
+        min_velocity=[0.0, 0.0, -AUTO_ANGULAR_LIMIT_RAD_S])
+    (directory / 'pickup_nav2.yaml').write_text(yaml.safe_dump(nav))
+    parameters = {f'{name}_xy_yaw': pose for name, pose in poses.items()}
+    (directory / 'pickup_control.yaml').write_text(yaml.safe_dump(
+        {'control_node': {'ros__parameters': parameters}}))
 
 
 def write_audit_config(directory):
@@ -167,7 +257,7 @@ class Processes:
     def close(self):
         # Remove the drive publisher first; keep hardware available for cancel.
         errors = []
-        for name in ('joystick', 'control', 'vision', 'camera', 'moveit',
+        for name in ('joystick', 'control', 'navigation', 'mux', 'vision', 'camera', 'moveit',
                      'hardware', 'joy'):
             try:
                 self.stop(name)
@@ -181,7 +271,7 @@ class Processes:
 class Readiness:
     """Observe real ROS data/services without sending any motion goals."""
 
-    def __init__(self, report, telemetry=None):
+    def __init__(self, report, telemetry=None, pickup=False):
         import rclpy
         from rclpy.action import ActionClient
         from rclpy.qos import DurabilityPolicy, QoSProfile
@@ -219,6 +309,19 @@ class Readiness:
                                     '/execute_trajectory'),
             'find': ActionClient(self.node, FindObject, '/find_object'),
         }
+        if pickup:
+            from geometry_msgs.msg import PoseWithCovarianceStamped
+            from nav2_msgs.action import NavigateToPose
+            from nav2_msgs.msg import CostmapFilterInfo
+            self.actions['navigation'] = ActionClient(
+                self.node, NavigateToPose, '/navigate_to_pose')
+            self.node.create_subscription(
+                CostmapFilterInfo, '/keepout_filter_info',
+                lambda message: self.receive('keepout', message),
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            self.node.create_subscription(
+                PoseWithCovarianceStamped, '/amcl_pose',
+                lambda message: self.receive('amcl', message), 10)
         self.cartesian = self.node.create_client(
             GetCartesianPath, '/compute_cartesian_path')
         self.stop_publisher = self.node.create_publisher(
@@ -282,6 +385,11 @@ class Readiness:
         return {name for name, _ in self.node.get_node_names_and_namespaces()}
 
     def ready(self, name):
+        if name == 'mux':
+            return 'twist_mux' in self.nodes()
+        if name == 'navigation':
+            return (self.actions['navigation'].server_is_ready()
+                    and {'keepout', 'amcl'} <= self.received.keys())
         if name == 'joy':
             if not self.fresh('joy'):
                 return False
@@ -395,7 +503,12 @@ def main():
                       help='이번 실행만 물체별 파지 프로필로 Pick 시험')
     mode.add_argument('--reviewed-approach-plan', type=Path,
                       help='검토한 접근 전용 계획: 시작 시 대기, 명시적 서비스로 1회 실행')
+    mode.add_argument('--auto-pickup', action='store_true',
+                      help='등록된 대기 위치에서 픽업까지 Nav2로 이동한 뒤 파지')
+    parser.add_argument('--navigation-map', type=Path, default=PICKUP_MAP,
+                        help='같은 폴더에 마스크·위치 파일이 있는 지도 YAML')
     args = parser.parse_args()
+    navigation_map = args.navigation_map.expanduser().resolve()
     if not 0 < args.timeout <= 600:
         parser.error('--timeout must be between 0 and 600 seconds')
     if args.dry_run:
@@ -403,13 +516,22 @@ def main():
         audit = WORKSPACE / 'log/AUDIT_RUN' if args.recognition_audit else None
         profile = (WORKSPACE / 'log/PROFILE_TRIAL_RUN'
                    if args.grasp_profile_trial else None)
-        for name, command in stages(audit, args.reviewed_approach_plan, profile):
+        pickup = WORKSPACE / 'log/PICKUP_RUN' if args.auto_pickup else None
+        for name, command in stages(audit, args.reviewed_approach_plan, profile, pickup,
+                                    navigation_map):
             print(f'{name}: {shlex.join(command)}')
         print('command/state: 위 터미널과 monitor.log에 통합 표시')
         print('control: 접근 서비스 대기' if args.reviewed_approach_plan else
               '주의: 실제 실행 시 control 단계에서 기존 HOME 동작 실행')
         print('주의: 공급 하드웨어 드라이버는 종료 시에도 자체 복귀/집게 초기화 수행')
         return 0
+
+    if args.auto_pickup:
+        for path in (navigation_map,
+                     navigation_map.with_name(navigation_map.stem + '_keepout.yaml'),
+                     navigation_map.with_name(navigation_map.stem + '_waypoints.yaml')):
+            if not path.is_file():
+                parser.error(f'주행 설정 파일 없음: {path}')
 
     (WORKSPACE / 'log').mkdir(exist_ok=True)
     lock = (WORKSPACE / 'log/eateded.lock').open('w')
@@ -461,7 +583,7 @@ def main():
                 telemetry.write(json.dumps(dict(
                     elapsed=time.monotonic() - started, **data)) + '\n')
 
-            observer = Readiness(report, record)
+            observer = Readiness(report, record, pickup=args.auto_pickup)
             report(f'감독 프로세스 pid={os.getpid()}, ppid={os.getppid()}, '
                    f'sid={os.getsid(0)}')
             report(f'로그: {directory}')
@@ -474,9 +596,22 @@ def main():
                 report('인식 기록 모드: 물체 인식 후 집지 않고 HOME으로 복귀합니다.')
             if args.grasp_profile_trial:
                 report('프로필 파지 시험: 물체 인식 후 실제 팔·집게를 움직입니다.')
+
+            def monitor_localization():
+                processes.check()
+                observer.spin()
+                if not observer.fresh('joy'):
+                    raise RuntimeError('조이스틱 입력이 끊겼습니다. 자동 진행 중단.')
+
             for name, command in stages(directory if args.recognition_audit else None,
                                         args.reviewed_approach_plan,
-                                        directory if args.grasp_profile_trial else None):
+                                        directory if args.grasp_profile_trial else None,
+                                        directory if args.auto_pickup else None,
+                                        navigation_map):
+                if name == 'navigation':
+                    report('정지 라이다로 등록된 대기 위치를 확인합니다.')
+                    prepare_pickup(directory, navigation_map=navigation_map,
+                                   on_wait=monitor_localization)
                 # Do not start HOME with stale or pressed joystick inputs.
                 if name == 'control':
                     wait_ready('joy', observer, processes, args.timeout)
