@@ -729,6 +729,7 @@ def test_final_advance_requires_two_clear_fresh_grids(monkeypatch, stream, passe
                             get_clock=lambda: clock, _check_parked_drive=Mock(),
                             _parking_odom=lambda: (0., 0., 0.))
     robot._clearance_sample = lambda *a, **kw: PickupControl._clearance_sample(robot, *a, **kw)
+    robot._parking_cells = lambda *args: PickupControl._parking_cells(robot, *args)
     robot._parking_scene = lambda after: PickupControl._parking_scene(robot, after)
 
     def tick(dt, op):
@@ -1004,6 +1005,62 @@ def test_roundtrip_picks_only_after_selected_box_fallback_arrives(monkeypatch, a
     assert node._drive_to_waypoint.call_args.args[2] == sites[marker][0]
     assert bool(pick.call_count) == arrives
     read.assert_called_once_with(node, 8, marker, retry=False)
+
+
+@pytest.mark.parametrize('marker_visible', [True, False])
+@pytest.mark.parametrize('outcome', ['arrived', 'cancelled', 'blocked', 'pose_error'])
+def test_b_final_replans_with_footprint_after_navfn_abort(monkeypatch, marker_visible, outcome):
+    import numpy as np
+    import b_view_comparison as trial
+
+    site, stage = (.30, 0., 0.), (0., 0., 0.)
+    robot = Mock(supervised_a_roundtrip=True, pickup=site, pickup_approach_tree='pickup.xml')
+    robot._parking_odom.return_value = stage
+    robot._check_parked_drive.return_value = stage
+    robot._drive_to_waypoint.side_effect = [True, trial.StagingUnavailable(), False]
+    cells = np.full((80, 80), 253, dtype=np.uint8)
+    if outcome == 'blocked':
+        cells[:, 40] = 254  # Crossing this band would hit an occupied cell.
+    grid = (1, cells, .025, (-.8, -.8))
+    robot._parking_cells.return_value = grid
+    corners = [(.115, .27), (-.28, .27), (-.28, -.27), (.115, -.27)]
+    robot._parking_scene.return_value = (*grid, corners)
+    read = Mock(return_value=trial.compose(site, trial.B_MARKER_REFERENCE))
+    if not marker_visible:
+        read.side_effect = trial.MarkerUnavailable()
+    monkeypatch.setattr(trial, 'observe', read)
+
+    def motion(node, op, marker_id, entry, heading, interrupted, *, reroute):
+        assert node is robot and marker_id == 24 and op == 3 and reroute
+        assert entry == pytest.approx(site)
+        if outcome == 'cancelled':
+            raise trial.OperationCancelled()
+        if outcome == 'arrived':
+            robot._check_parked_drive.return_value = site
+
+    advance = Mock(side_effect=motion)
+    monkeypatch.setattr(trial, 'drive_marker_entry', advance)
+    if outcome == 'cancelled':
+        with pytest.raises(trial.OperationCancelled):
+            trial.approach_registered_box(robot, 3, pickup_control.ParkingReplan, 24)
+        assert robot._drive_to_waypoint.call_count == 2
+    else:
+        assert trial.approach_registered_box(robot, 3, pickup_control.ParkingReplan, 24) == (outcome == 'arrived')
+    assert advance.call_count == int(outcome != 'blocked')
+
+
+@pytest.mark.parametrize('missing', ['local', 'global'])
+def test_b_inflation_waits_for_both_costmaps(monkeypatch, missing):
+    import b_view_comparison as trial
+
+    node = Mock()
+    node._check_parked_drive.return_value = node._parking_odom.return_value = (0., 0., 0.)
+    node._parking_scene.return_value = None if missing == 'local' else Mock()
+    node._parking_cells.return_value = None if missing == 'global' else Mock()
+    advance = Mock()
+    monkeypatch.setattr(trial, 'drive_marker_entry', advance)
+    assert not trial.try_inflated_b_entry(node, 7, (.3, 0., 0.), pickup_control.ParkingReplan)
+    advance.assert_not_called()
 
 
 @pytest.mark.parametrize('status,error', [

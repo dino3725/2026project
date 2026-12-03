@@ -211,6 +211,38 @@ def test_swept_footprint_checks_entire_cells_and_final_pose():
     assert not clear(.020)
 
 
+@pytest.mark.parametrize('layer,cost', [('global', 254), ('local', 255)])
+def test_b_inflation_accepts_exact_goal_or_smallest_clear_setback(layer, cost):
+    import numpy as np
+    from pickup_localization import inflated_parking_entry, move_footprint
+
+    # Same physical lane, with map +x pointing along odom +y.
+    map_pose, odom_pose = (0., 0., 0.), (.10, .05, math.pi/2)
+    home = [(.115, .27), (-.28, .27), (-.28, -.27), (.115, -.27)]
+    corners = move_footprint(home, map_pose, odom_pose)
+    target = (.30, 0., 0.)
+    global_cells = np.full((100, 100), 253, dtype=np.uint8)
+    local_cells = global_cells.copy()
+    def choose():
+        return inflated_parking_entry((global_cells, .025, (-.80, -.80)),
+                                      (local_cells, .025, (-.80, -.80)),
+                                      map_pose, odom_pose, corners, target, target)
+
+    assert choose() == (target, 0.)
+    if layer == 'global':
+        global_cells[:, 48] = cost   # Barrier near edge at map x=.40.
+    else:
+        local_cells[50, :] = cost    # Barrier near edge at odom y=.45.
+    entry, setback = choose()
+    assert .015 <= setback <= .020
+    assert entry == pytest.approx((.30 - setback, 0., 0.))
+    if layer == 'global':
+        global_cells[:, 46] = cost
+    else:
+        local_cells[48, :] = cost
+    assert choose() is None
+
+
 @pytest.mark.parametrize('distance,cell_x', [(.37, .45), (-.12, -.37)])
 def test_full_straight_leg_rejects_an_obstacle_beyond_old_step(distance, cell_x):
     import math

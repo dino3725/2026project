@@ -239,6 +239,27 @@ def clear_parking_entry(grid, resolution, origin, corners, start, target):
             and clear_turn(end_xy, heading, math.remainder(target[2] - angle, math.tau)))
 
 
+def inflated_parking_entry(global_grid, local_grid, map_pose, odom_pose, corners, map_goal, relative_goal):
+    """Select the closest clear B entry in a NavFn-blocked inflation cell."""
+    cells, resolution, origin = global_grid
+    x, y = (math.floor((value - base) / resolution) for value, base in zip(map_goal[:2], origin))
+    if not (0 <= x < cells.shape[1] and 0 <= y < cells.shape[0] and cells[y, x] == 253):
+        return None
+    dx, dy, yaw = relative_goal
+    if math.hypot(dx, dy) > .50 or abs(yaw) > .35:
+        return None
+    map_corners = move_footprint(corners, odom_pose, map_pose)
+    for millimeters in range(0, 41, 5):
+        setback = millimeters / 1000.
+        entry = (dx - setback * math.cos(yaw), dy - setback * math.sin(yaw), yaw)
+        if entry[0] <= 0 or abs(math.atan2(entry[1], entry[0])) > .40:
+            continue
+        if (clear_parking_entry(*global_grid, map_corners, map_pose, entry)
+                and clear_parking_entry(*local_grid, corners, odom_pose, entry)):
+            return entry, setback
+    return None
+
+
 def straight_progress(start, pose, signed_distance):
     """Return signed forward travel inside a bounded straight parking corridor."""
     if not (all(map(math.isfinite, (*start, *pose, signed_distance)))

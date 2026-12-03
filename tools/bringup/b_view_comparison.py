@@ -10,7 +10,9 @@ from rcl_interfaces.srv import SetParameters
 from rclpy.parameter import Parameter
 
 from marker_parking_trial import relative_pose
-from pickup_localization import StagingUnavailable, parking_entry_candidates, clear_parking_entry
+from pickup_localization import (
+    StagingUnavailable, clear_parking_entry, inflated_parking_entry, parking_entry_candidates,
+)
 from pickup_marker import MarkerObserver, MarkerUnavailable, compose, correction, wrap
 
 
@@ -200,17 +202,55 @@ def drive_marker_entry(node, op, marker_id, target, heading, interrupted, *, rer
         raise RuntimeError('Stopped outside the marker goal tolerance')
 
 
+def try_inflated_b_entry(node, op, goal, interrupted):
+    """Use the live swept HOME footprint when NavFn rejects the final B pose."""
+    prior = node._check_parked_drive(op)
+    target = relative_pose(prior, goal)
+    if math.hypot(*target[:2]) > .50:
+        return False
+    odom = node._parking_odom()
+    local = node._parking_scene()
+    # The global map includes keepout and publishes at 1 Hz; local publishes at 5 Hz.
+    global_scene = node._parking_cells(node.global_parking_grid, 'map', 2_000_000_000)
+    if local is None or global_scene is None:
+        node.get_logger().info('B final approach: waiting for fresh global and local grids')
+        return False
+    choice = inflated_parking_entry(global_scene[1:], local[1:4], prior, odom, local[4], goal, target)
+    if choice is None:
+        return False
+    entry, setback = choice
+    node.get_logger().info(f'B footprint entry: cost=253, setback={setback:.3f} m')
+    try:
+        drive_marker_entry(node, op, 24, entry, math.atan2(entry[1], entry[0]), interrupted, reroute=True)
+    except interrupted as exc:
+        node.get_logger().info(f'B footprint entry interrupted: {exc}')
+        return False
+    parked = node._check_parked_drive(op)
+    node._report_waypoint_stop('B footprint parking', parked, goal)
+    return (math.dist(parked[:2], goal[:2]) <= .05 and
+            abs(wrap(parked[2] - goal[2])) <= .08)
+
+
 def approach_registered_box(node, op, interrupted, marker_id):
     """Approach the selected waypoint using its own marker's parking reference."""
     label, reference = {23: ('A', A_MARKER_REFERENCE), 24: ('B', B_MARKER_REFERENCE)}[marker_id]
     site = node.pickup
     stage = compose(site, (-.30, 0., 0.))
+    footprint_entry = node.supervised_a_roundtrip and marker_id == 24
 
     def finish_with_nav2():
-        node.get_logger().info(f'Replanning to registered {label} from current pose with Nav2')
-        return node._drive_to_waypoint(
-            op, node._check_parked_drive(op), site, carrying=False, waypoint_label=f'{label} final approach',
-            behavior_tree=node.pickup_approach_tree)
+        while True:
+            node.get_logger().info(f'Replanning to registered {label} from current pose with Nav2')
+            try:
+                return node._drive_to_waypoint(
+                    op, node._check_parked_drive(op), site, carrying=False, optional_staging=footprint_entry,
+                    waypoint_label=f'{label} final approach', behavior_tree=node.pickup_approach_tree)
+            except StagingUnavailable:
+                if not footprint_entry:
+                    raise
+                if try_inflated_b_entry(node, op, site, interrupted):
+                    return True
+                node._sleep_cancelable(1., op)
 
     far_odom = None
     try:
@@ -250,6 +290,8 @@ def approach_registered_box(node, op, interrupted, marker_id):
                     op, prior, goal, carrying=False, optional_staging=True,
                     waypoint_label=f'{label} marker parking', behavior_tree=node.pickup_approach_tree)
             except StagingUnavailable:
+                if footprint_entry and try_inflated_b_entry(node, op, goal, interrupted):
+                    return True
                 return finish_with_nav2()
         return finish_with_nav2()
     scene = node._parking_scene()
