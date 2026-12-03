@@ -70,7 +70,7 @@ class VisionNode2(VisionNode):
         self._countdown_updated_at = 0.0
 
         super().__init__()
-        for target in ('coke', 'vaseline'):
+        for target in ('airpod', 'coke', 'tissue', 'vaseline'):
             self.create_service(
                 Trigger, f'/vision/observe_{target}_box', partial(self.observe_target_box, target),
                 callback_group=self.callback_group)

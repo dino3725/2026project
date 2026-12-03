@@ -6,6 +6,7 @@ from unittest.mock import Mock, call
 
 from action_msgs.msg import GoalStatus
 from builtin_interfaces.msg import Time
+from control_pkg.command_protocol import DEFAULT_SUPPORTED_TARGETS
 from control_pkg.control_node import ControlNode
 from control_pkg.task_state import TaskState
 import pytest
@@ -1110,14 +1111,15 @@ def test_live_scan_checks_swept_rear_corner_and_allows_clear_turn():
 @pytest.mark.parametrize('target,enabled,supervised,expected', [
     (' coke ', True, False, True), ('coke', True, True, True),
     (' Vaseline ', True, True, True), ('vaseline', True, False, False),
-    ('airpod', True, True, False), ('coke', False, False, False),
+    ('airpod', True, True, True), ('tissue', True, True, True),
+    ('cup', True, True, False), ('coke', False, False, False),
 ])
 def test_voice_roundtrip_claims_requested_target_only_in_idle(target, enabled, supervised, expected):
     robot = object.__new__(PickupControl)
     robot.__dict__.update(
         mapping_only=False, navigation_check_b=True, empty_roundtrip=False,
         voice_roundtrip=enabled, supervised_a_roundtrip=supervised, _lock=RLock(), state=TaskState.IDLE,
-        box_clients={'coke': Mock(), 'vaseline': Mock()} if supervised else {'coke': Mock()},
+        box_clients={key: Mock() for key in (DEFAULT_SUPPORTED_TARGETS if supervised else ('coke',))},
         _publish_target=Mock(),
         waiting=(1., 2., .3), start_at_observation=False, assume_observation=False,
         view_stage_start=None, resume_b_parking=False, _check_drive=Mock(return_value=(1., 2., .3)),
@@ -1171,7 +1173,7 @@ def test_roundtrip_selects_box_afresh_and_uses_its_marker_until_pick(monkeypatch
         start_at_observation=False, view_stage_start=None, resume_a_final=False, marker_pick_site='a',
         auto_delivery=True, b_marker_pick=True, b_view_comparison=True, auto_pickup_b=False,
         waiting=(1.51, .18, 0.), observation=(3.39, 2.07, 1.60), pickup=a,
-        box_sites={23: (a, None), 24: (b, None)}, box_clients={'coke': Mock(), 'vaseline': Mock()},
+        box_sites={23: (a, None), 24: (b, None)}, box_clients={k: Mock() for k in DEFAULT_SUPPORTED_TARGETS},
         _wait_future=Mock(), _sleep_cancelable=Mock(), recognition_settle=.5, tree='short_trial.xml',
         pickup_approach_tree='pickup_b_approach.xml', _lock_navigation=Mock(), _publish_target=Mock(),
         _set_state=Mock(), get_logger=Mock())
@@ -1181,7 +1183,9 @@ def test_roundtrip_selects_box_afresh_and_uses_its_marker_until_pick(monkeypatch
 
     for target, marker, site, ref in [('vaseline', 24, b, trial.B_MARKER_REFERENCE),
                                       ('vaseline', 23, a, trial.A_MARKER_REFERENCE),
-                                      ('coke', 24, b, trial.B_MARKER_REFERENCE)]:
+                                      ('coke', 24, b, trial.B_MARKER_REFERENCE),
+                                      ('airpod', 23, a, trial.A_MARKER_REFERENCE),
+                                      ('tissue', 24, b, trial.B_MARKER_REFERENCE)]:
         node.current_target_class = target
         current = node.waiting
         labels = []
