@@ -211,6 +211,9 @@ class PickupControl(ControlNode):
         elif self.supervised_a_roundtrip:
             # This route uses the marker offsets in b_view_comparison, without reference files.
             self.box_sites = {23: (self.pickup, None), 24: (self._waypoint('pickup_b'), None)}
+            self.global_parking_grid = None
+            self.create_subscription(Costmap, '/global_costmap/costmap_raw',
+                                     lambda msg: setattr(self, 'global_parking_grid', msg), 1)
         if self.auto_pickup_b:
             self.observation = self._waypoint('observation')
         if self.observe_boxes or self.auto_pickup_b or self.b_view_comparison:
@@ -719,29 +722,33 @@ class PickupControl(ControlNode):
                 # Discard every remaining leg, including a queued turn or advance.
                 # Localize at rest before computing another collision-checked goal.
 
-    def _parking_scene(self, after=-1):
-        """Snapshot one fresh local grid and its measured footprint in odom."""
+    def _parking_cells(self, grid, frame, max_age_ns):
+        """Read axis-aligned costmap cells in their published frame."""
         import numpy as np
 
-        grid, foot = self.parking_grid, self.parking_polygon
-        if grid is None or foot is None:
+        if grid is None or grid.header.frame_id != frame:
             return None
         stamp = Time.from_msg(grid.header.stamp).nanoseconds
-        foot_stamp = Time.from_msg(foot.header.stamp).nanoseconds
-        now = self.get_clock().now().nanoseconds
-        if (grid.header.frame_id != 'odom' or foot.header.frame_id != 'odom'
-                or min(stamp, foot_stamp) <= after
-                or not 0 <= now - stamp < 750_000_000
-                or not 0 <= now - foot_stamp < 500_000_000):
+        if not 0 <= self.get_clock().now().nanoseconds - stamp < max_age_ns:
             return None
         meta = grid.metadata
         q = meta.origin.orientation
         if abs(q.w) < .999999 or max(abs(q.x), abs(q.y), abs(q.z)) > .00001:
-            raise RuntimeError('Unexpected rotated local grid during final approach')
+            raise RuntimeError(f'Unexpected rotated {frame} grid during final approach')
         cells = np.frombuffer(grid.data, dtype=np.uint8).reshape(meta.size_y, meta.size_x)
-        origin = (meta.origin.position.x, meta.origin.position.y)
+        return stamp, cells, meta.resolution, (meta.origin.position.x, meta.origin.position.y)
+
+    def _parking_scene(self, after=-1):
+        """Snapshot one fresh local grid and its measured footprint in odom."""
+        grid, foot = self._parking_cells(self.parking_grid, 'odom', 750_000_000), self.parking_polygon
+        if grid is None or foot is None or foot.header.frame_id != 'odom':
+            return None
+        foot_stamp = Time.from_msg(foot.header.stamp).nanoseconds
+        if (min(grid[0], foot_stamp) <= after
+                or not 0 <= self.get_clock().now().nanoseconds - foot_stamp < 500_000_000):
+            return None
         pts = [(p.x, p.y) for p in foot.polygon.points]
-        return stamp, cells, meta.resolution, origin, pts
+        return (*grid, pts)
 
     def _clearance_sample(self, distance, reversing, *, after=-1, moving=None):
         """Return the stamp and swept-footprint verdict of a fresh odom grid."""
