@@ -26,7 +26,28 @@ ROS_DOMAIN_ID=37 ros2 service call /navigation/start_a_backup_trial std_srvs/srv
 
 로봇은 콜라와 A 표식을 확인하고 등록된 A 정면으로 접근한다. 정면에서 마커와 지도상 주차점을 비교하고 회전·직진에 필요한 공간이 있는 경로를 고른다. 직진 경로가 막히면 현재 자리에서 Nav2가 A 주차점까지 다시 계획한다. 주차한 뒤 인식 자세에서 콜라를 다시 찾아 집고, CARGO 자세로 12cm 후진하면 시험이 끝난다. 실행 폴더의 `control.log`에서 `A entry:`와 `Replanning to registered A`로 선택된 방식을 확인할 수 있다.
 
-대기 위치부터 전달과 복귀까지 시연할 때는 첫 터미널에서 `./eateded --a-delivery-roundtrip`으로 시작한 뒤 노트북에서 음성 명령을 보낸다.
+### 대기 위치에서 A 파지·전달·복귀까지
+
+운영자가 로봇을 등록된 대기 위치에 원래 방향으로 놓고 경로를 확인한다. 콜라는 마커 23이 붙은 A 상자 위에 둔다. 실행기는 이 대기 좌표로 AMCL을 초기화한다. 출발 때에는 바퀴 정지와 현재 위치 피드백 수신을 확인한다.
+
+**Jetson SSH 터미널**
+
+```bash
+cd ~/2026project
+ROS_DOMAIN_ID=37 ./eateded --a-delivery-roundtrip
+```
+
+**노트북 로컬 터미널**
+
+```bash
+cd ~/2026project
+source ./voice_env.sh
+ROS_DOMAIN_ID=37 ros2 launch voice_command_pkg voice_command.launch.py
+```
+
+Jetson에 `전체 실행 완료`, 노트북에 `[LISTENING]`이 뜨면 “콜라 가져다줘”라고 말한다. A 정면에서는 마커 관측과 등록 좌표로 주차 목표를 정하고 Nav2가 그곳까지 주행한다. 가상벽은 전역 경로를 계획할 때 사용한다. 경로를 추종할 때는 현재 차체 위치에서 라이다 비용지도를 검사하며 전방으로 차체를 투영하는 시간은 0초다. 파지 후에는 후방 공간을 확인하고 12 cm 후진한다. 전달 위치에서 손바닥을 2초간 보여 주거나 F710 B를 누르면 물체를 놓고 대기로 복귀한다. F710 Y와 음성 “멈춰”는 왕복 중에도 동작한다.
+
+Y로 멈춘 세션에 코드 변경을 적용하려면 Jetson 실행 터미널에서 `Ctrl+C`로 종료를 마친 뒤 대기 위치에서 위 명령으로 새로 시작한다.
 
 ### 현장 파지 시연 · 바퀴 잠금
 

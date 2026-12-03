@@ -184,11 +184,15 @@ def prepare_pickup(directory, auto_delivery=False, navigation_map=PICKUP_MAP,
                    marker_parking_trial=0, b_view_comparison=False, resume_view_stage=None, b_marker_pick=False,
                    assume_observation=False, marker_pick_site='b', scan_guarded_turn=False, resume_a_final=None,
                    voice_roundtrip=False, stop_after_backup=False):
-    """Confirm placement against lidar before seeding AMCL at the selected start waypoint."""
+    """Seed AMCL from the selected start and prepare the route's Nav2 profile."""
     import math
     import yaml
 
     precision_b = navigation_check_b or auto_pickup_b
+    supervised_a_roundtrip = (
+        voice_roundtrip and auto_delivery and navigation_check_b and b_view_comparison and b_marker_pick
+        and marker_pick_site == 'a' and not (stop_after_backup or start_at_observation
+                                            or resume_b_parking or resume_view_stage or resume_a_final))
     waypoint_file = navigation_map.with_name(navigation_map.stem + '_waypoints.yaml')
     if not navigation_map.with_name(navigation_map.stem + '_keepout.yaml').is_file():
         raise ValueError('Navigation map requires a matching keepout mask')
@@ -260,6 +264,8 @@ def prepare_pickup(directory, auto_delivery=False, navigation_map=PICKUP_MAP,
         if not (start_at_observation and b_marker_pick and navigation_check_b):
             raise ValueError('Assumed start requires a marker pick trial at observation')
         seed = tuple(start)
+    elif supervised_a_roundtrip:
+        seed = tuple(start)
     else:
         estimate_path = directory / f'{start_name}_pose_estimate.json'
         estimate_command = [
@@ -293,7 +299,7 @@ def prepare_pickup(directory, auto_delivery=False, navigation_map=PICKUP_MAP,
             raise RuntimeError(f'라이다 위치가 등록된 출발점({start_name}) 위치·방향과 일치하지 않습니다.')
     nav = yaml.safe_load(
         (WORKSPACE / 'src/eated_navigation/config/lab_home_nav2.yaml').read_text())
-    # Supply the lidar estimate via SetInitialPose so its covariance is retained.
+    # Supply the selected seed and covariance together via SetInitialPose.
     nav['amcl']['ros__parameters']['set_initial_pose'] = False
     nav['controller_server']['ros__parameters']['FollowPath'].update(
         max_speed_xy=AUTO_LINEAR_LIMIT_M_S,
@@ -389,6 +395,12 @@ def prepare_pickup(directory, auto_delivery=False, navigation_map=PICKUP_MAP,
         local['publish_frequency'] = min(5., local['update_frequency'])
     if resume_a_final is not None:
         nav['local_costmap']['local_costmap']['ros__parameters']['eated_local_keepout'] = False
+    if supervised_a_roundtrip:
+        # Keep the edited mask in the global planner. The local grid uses the LDS.
+        nav['local_costmap']['local_costmap']['ros__parameters']['eated_local_keepout'] = False
+        for name in ('ObservationTransit', 'PickupApproach'):
+            # Humble RPP checks the current footprint before its forward projection loop.
+            controller[name]['max_allowed_time_to_collision_up_to_carrot'] = 0.0
     (directory / 'pickup_nav2.yaml').write_text(yaml.safe_dump(nav))
     parameters = {f'{name}_xy_yaw': pose for name, pose in poses.items()}
     if precision_b or roundtrip_pickup_b or observe_boxes:
@@ -410,6 +422,8 @@ def prepare_pickup(directory, auto_delivery=False, navigation_map=PICKUP_MAP,
     if voice_roundtrip:
         parameters['voice_roundtrip'] = True
         parameters['arrival_timeout_sec'] = 8.0
+    if supervised_a_roundtrip:
+        parameters['supervised_a_roundtrip'] = True
     if b_view_comparison:
         # The backup trial skips only the initial scan fit; keep its live pose check.
         if assume_observation and not stop_after_backup:
@@ -979,7 +993,8 @@ def main():
                 or args.b_marker_pick or args.b_view_comparison or args.align_marker or args.observe_boxes):
             parser.error('The selected A route already defines its own start and marker mode')
         args.start_at_observation = args.a_backup_trial
-        args.a_marker_pick = args.navigation_check_b = args.auto_delivery = args.scan_guarded_turn = True
+        args.a_marker_pick = args.navigation_check_b = args.auto_delivery = True
+        args.scan_guarded_turn = args.scan_guarded_turn or args.a_backup_trial or bool(args.resume_a_final)
     if args.scan_guarded_turn and not args.a_marker_pick:
         parser.error('--scan-guarded-turn requires --a-marker-pick')
     if args.resume_a_final and not args.a_marker_pick:
@@ -1136,6 +1151,8 @@ def main():
                         report('직전 A 접근점의 정차 좌표로 초기화하고 ID 23을 재관측합니다.')
                     elif args.assume_observation:
                         report('이번 시험은 등록된 확인 위치로 초기화합니다.')
+                    elif args.a_delivery_roundtrip:
+                        report('A 왕복: 사용자가 맞춘 대기 위치·방향으로 AMCL을 초기화합니다.')
                     else:
                         report('정지 라이다로 등록된 출발 위치를 확인합니다.')
                     seed = prepare_pickup(directory, auto_delivery=args.auto_delivery,
