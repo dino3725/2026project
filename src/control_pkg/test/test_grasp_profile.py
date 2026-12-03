@@ -81,6 +81,7 @@ def test_profile_audit_logs_targets_but_does_not_pick(profiles, surface_z):
     result = SimpleNamespace(x=.2, y=.1, z=surface_z)
     logger = Mock()
     node = SimpleNamespace(
+        coke_reach_trial=False,
         _lock=RLock(),
         _send_joint_pose=Mock(), _sleep_cancelable=Mock(), _set_state=Mock(),
         _find_object=Mock(return_value=result), _finish_task=Mock(),
@@ -96,6 +97,7 @@ def test_profile_audit_logs_targets_but_does_not_pick(profiles, surface_z):
     )
     node._profile_pick_targets = MethodType(ControlNode._profile_pick_targets, node)
 
+    node._observe_and_close = ControlNode._observe_and_close.__get__(node)
     ControlNode._recognition_pick_sequence(node, 1)
 
     assert node._set_state.call_args.args == (TaskState.RETURN_HOME, 1)
@@ -106,3 +108,21 @@ def test_profile_audit_logs_targets_but_does_not_pick(profiles, surface_z):
         assert 'rejected target' in logger.warn.call_args_list[0].args[0]
     node._send_cartesian_pose.assert_not_called()
     node._send_gripper.assert_not_called()
+
+
+def test_stationary_coke_preview_requires_both_legs_and_preserves_height():
+    from control_pkg.control_node import ControlNode
+
+    def preview(point, op, label, *, plan_only, start_joints=None):
+        assert plan_only
+        if label == 'TRIAL_APPROACH':
+            return [0.] * 4
+        assert start_joints == [0.] * 4
+        if point[0] > .291:
+            raise RuntimeError('MoveIt TRIAL_PICK failed: error=99999')
+
+    node = SimpleNamespace(_send_cartesian_pose=preview, get_logger=Mock())
+    contact, approach = ControlNode._preview_coke_approach(
+        node, (.30, 0., .197), (.30, 0., .254), 1)
+    assert contact == pytest.approx((.29, 0., .197))
+    assert approach == pytest.approx((.27, 0., .254))

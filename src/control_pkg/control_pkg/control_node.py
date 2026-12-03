@@ -22,7 +22,6 @@ from moveit_msgs.msg import (
 from moveit_msgs.srv import GetCartesianPath
 from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -51,6 +50,10 @@ class ActionOutcomeUnknown(RuntimeError):
     """An action may still be executing; automatic HOME must not follow."""
 
 
+class EmptyGrasp(RuntimeError):
+    """The CLOSE action reached its empty, fully closed range."""
+
+
 class ArmArrivalUnverified(ActionOutcomeUnknown):
     """Post-action feedback is invalid; do not descend or auto-HOME."""
 
@@ -71,9 +74,12 @@ class ControlNode(Node):
         self._worker: Optional[threading.Thread] = None
         self._previous_buttons = []
         self._current_joint_positions: Optional[list[float]] = None
+        self._finger_sample = None
         self._joint_received_at = 0.0
         self._joint_stamp_ns = 0
         self._emergency_active = False
+        self._joy_disconnected = False
+        self._joy_neutral_seen = False
 
         self._declare_parameters()
         self._read_parameters()
@@ -230,6 +236,8 @@ class ControlNode(Node):
         self.declare_parameter('home_button_index', 2)
         self.declare_parameter('emergency_button_index', 3)
         self.declare_parameter('home_on_startup', True)
+        self.declare_parameter('stationary_pick_only', False)
+        self.declare_parameter('coke_reach_trial', False)
         self.declare_parameter('home_pose_deg', [0.0, -101.0, 53.0, 70.0])
         self.declare_parameter(
             'recognition_pose_deg',
@@ -273,6 +281,7 @@ class ControlNode(Node):
         self.declare_parameter('moveit_planning_time_sec', 3.0)
         self.declare_parameter('moveit_velocity_scale', 0.10)
         self.declare_parameter('moveit_acceleration_scale', 0.10)
+        self.declare_parameter('retreat_min_lift_m', 0.03)
         self.declare_parameter('retreat_cartesian_step_m', 0.005)
         self.declare_parameter('retreat_joint_jump_rad', 0.35)
         self.declare_parameter('arrival_joint_tolerance_deg', 1.0)
@@ -286,6 +295,10 @@ class ControlNode(Node):
             return self.get_parameter(name).value
 
         self.supported_targets = tuple(value('supported_targets'))
+        self.stationary_pick_only = bool(value('stationary_pick_only'))
+        self.coke_reach_trial = bool(value('coke_reach_trial'))
+        if self.coke_reach_trial and not self.stationary_pick_only:
+            raise ValueError('Coke reach trial requires stationary pick')
         self.recognition_button_index = int(value('recognition_button_index'))
         self.release_button_index = int(value('release_button_index'))
         self.home_button_index = int(value('home_button_index'))
@@ -400,6 +413,11 @@ class ControlNode(Node):
         self.moveit_acceleration_scale = float(
             value('moveit_acceleration_scale')
         )
+        self.retreat_min_lift = float(value('retreat_min_lift_m'))
+        if not math.isfinite(self.retreat_min_lift) or self.retreat_min_lift <= 0:
+            raise ValueError('retreat_min_lift_m must be finite and positive')
+        if self.pick_enabled and self.retreat_min_lift > self.retreat_offset[2]:
+            raise ValueError('Minimum lift exceeds requested lift')
         self.retreat_cartesian_step = float(value('retreat_cartesian_step_m'))
         self.retreat_joint_jump = float(value('retreat_joint_jump_rad'))
         self.arrival_joint_tolerance = math.radians(
@@ -462,7 +480,11 @@ class ControlNode(Node):
         accepted = decision.accepted
         message = decision.message
         if accepted and decision.action == STOP_ACTION:
-            self._handle_emergency_stop(source='voice')
+            with self._lock:
+                if msg.transcript == 'F710 disconnected':
+                    self._joy_disconnected = True
+                    self._joy_neutral_seen = False
+                self._handle_emergency_stop(source='voice')
             self._publish_command_status(
                 True, decision.action, decision.target_class, message
             )
@@ -493,30 +515,41 @@ class ControlNode(Node):
 
     def joy_callback(self, msg: Joy) -> None:
         """Dispatch rising edges for A/B/X/Y according to the task state."""
-        buttons = list(msg.buttons)
-        if not self._previous_buttons:
-            self._previous_buttons = [0] * len(buttons)
+        with self._lock:
+            buttons = list(msg.buttons)
+            if not self._previous_buttons:
+                self._previous_buttons = [0] * len(buttons)
 
-        emergency = self._rising_edge(buttons, self.emergency_button_index)
-        home = self._rising_edge(buttons, self.home_button_index)
-        release = self._rising_edge(buttons, self.release_button_index)
-        recognition = self._rising_edge(
-            buttons,
-            self.recognition_button_index,
-        )
-        self._previous_buttons = buttons
+            emergency = self._rising_edge(buttons, self.emergency_button_index)
+            home = self._rising_edge(buttons, self.home_button_index)
+            release = self._rising_edge(buttons, self.release_button_index)
+            recognition = self._rising_edge(
+                buttons,
+                self.recognition_button_index,
+            )
+            self._previous_buttons = buttons
 
-        if emergency:
-            self._handle_emergency_stop()
-            return
-        if home:
-            self._handle_home_recovery()
-            return
-        if release:
-            self._handle_release_request()
-            return
-        if recognition:
-            self._handle_recognition_request()
+            if self._joy_disconnected:
+                centered = len(msg.axes) >= 2 and all(abs(x) <= .08 for x in msg.axes[:2])
+                if len(buttons) >= 4 and centered and not any(buttons):
+                    self._joy_neutral_seen = True
+                elif home and not emergency and centered and self._joy_neutral_seen:
+                    self._joy_disconnected = False
+                    self._handle_home_recovery()
+                elif emergency:
+                    self._handle_emergency_stop()
+                return
+            if emergency:
+                self._handle_emergency_stop()
+                return
+            if home:
+                self._handle_home_recovery()
+                return
+            if release:
+                self._handle_release_request()
+                return
+            if recognition:
+                self._handle_recognition_request()
 
     def _handle_release_request(self) -> None:
         """Release once at CARGO using the same sequence as an open palm."""
@@ -595,28 +628,27 @@ class ControlNode(Node):
             self._emergency_active = True
             self._set_manual_drive(False, force=True)
             self._set_state(TaskState.ERROR)
-        self._cancel_active_goals()
-        self._publish_zero_velocity()
-        self._publish_arm_hold()
-        self._set_manual_drive(True, force=True)
+            self._cancel_active_goals()
+            self._publish_zero_velocity()
+            self._publish_arm_hold()
+            self._set_manual_drive(True, force=True)
         self.get_logger().error(
-            f'EMERGENCY STOP ({source}): actions cancelled and joystick base '
-            'control restored. Press X to return the arm HOME.'
+            f'EMERGENCY STOP ({source}): actions cancelled. Press X on the connected '
+            'joystick to return the arm HOME.'
         )
 
     def _handle_home_recovery(self) -> None:
         with self._lock:
             valid = self.state == TaskState.ERROR
             if valid:
-                self._stop_event.clear()
                 self._set_manual_drive(False, force=True)
                 self._publish_zero_velocity()
                 self._set_state(TaskState.RETURN_HOME)
+                self._start_operation(self._home_recovery_sequence)
         if valid:
             self.get_logger().info(
                 'X pressed in ERROR: returning arm HOME'
             )
-            self._start_operation(self._home_recovery_sequence)
         else:
             self.get_logger().warn(
                 'X ignored: HOME recovery is only available in ERROR'
@@ -625,6 +657,10 @@ class ControlNode(Node):
 
     def joint_state_callback(self, msg: JointState) -> None:
         positions = dict(zip(msg.name, msg.position))
+        if 'gripper_left_joint' in positions:
+            with self._lock:
+                self._finger_sample = (Time.from_msg(msg.header.stamp).nanoseconds,
+                                       float(positions['gripper_left_joint']))
         if all(name in positions and math.isfinite(positions[name])
                for name in self.JOINT_NAMES):
             current = [float(positions[name]) for name in self.JOINT_NAMES]
@@ -639,10 +675,11 @@ class ControlNode(Node):
         try:
             self.get_logger().info('Startup: moving manipulator to HOME')
             self._send_joint_pose(self.home_pose, operation_id, 'HOME')
-            self._ensure_active(operation_id)
-            self._set_state(TaskState.IDLE, operation_id)
-            self._set_manual_drive(True, force=True)
-            self.get_logger().info('Startup complete: joystick drive enabled')
+            with self._lock:
+                self._ensure_active(operation_id)
+                self._set_state(TaskState.IDLE, operation_id)
+                self._set_manual_drive(True, force=True)
+            self.get_logger().info('Startup complete: ready for a fetch command')
         except OperationCancelled:
             return
         except Exception as exc:
@@ -652,77 +689,33 @@ class ControlNode(Node):
                 auto_home=False,
             )
 
-    def _recognition_pick_sequence(self, operation_id: int) -> None:
+    def _recognition_pick_sequence(self, operation_id: int, *, recognition_ready=False) -> None:
         try:
-            self._send_joint_pose(
-                self.recognition_pose,
-                operation_id,
-                'RECOGNITION',
-            )
-            self._sleep_cancelable(self.recognition_settle, operation_id)
-            self._set_state(TaskState.VISION_SEARCH, operation_id)
-            result = self._find_object(operation_id)
-            point = (float(result.x), float(result.y), float(result.z))
-            with self._lock:
-                self.last_object_point = point
-            self.get_logger().info(
-                'Vision target received in base_link: '
-                f'({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f}) m'
-            )
-
-            targets = None
-            if self.grasp_target_mode == 'profile':
+            for attempt in (1, 2):
                 try:
-                    targets = self._profile_pick_targets(point, operation_id)
-                except (ValueError, TransformException) as exc:
-                    if self.pick_enabled:
-                        raise
-                    self.get_logger().warn(f'Grasp profile audit rejected target: {exc}')
-
-            if not self.pick_enabled:
-                self.get_logger().warn(
-                    'Pick motion skipped safely because pick_enabled=false. '
-                    'Returning HOME; set measured calibration/approach/'
-                    'retreat offsets before enabling Pick.'
-                )
-                self._set_state(TaskState.RETURN_HOME, operation_id)
-                self._send_joint_pose(self.home_pose, operation_id, 'HOME')
-                self._finish_task(operation_id)
-                return
-
-            self._set_state(TaskState.PICKING, operation_id)
-            if targets is None:
-                pick_point = self._add_xyz(point, self.pick_calibration)
-                pregrasp = self._add_xyz(pick_point, self.pregrasp_offset)
-            else:
-                pick_point, pregrasp = targets
-            self._send_gripper(self.gripper_open, operation_id, 'OPEN')
-            self._send_cartesian_pose(pregrasp, operation_id, 'PREGRASP')
-            self.get_logger().info(
-                f'Descending {(pregrasp[2] - pick_point[2]) * 100.0:.1f} cm '
-                'from PREGRASP to PICK'
-            )
-            self._send_cartesian_pose(pick_point, operation_id, 'PICK')
-            self._send_gripper(
-                self.gripper_closed,
-                operation_id,
-                'CLOSE',
-                accept_stall=True,
-            )
+                    if not self._observe_and_close(operation_id, recognition_ready):
+                        return  # Recognition-only audit finished at HOME.
+                    break
+                except EmptyGrasp as exc:
+                    self.get_logger().warn(f'Empty grasp on attempt {attempt}/2: {exc}')
+                    self._clear_empty_grasp(operation_id)
+                    if attempt == 2:
+                        raise EmptyGrasp('Both grasp attempts closed empty') from exc
+                    self._set_state(TaskState.MOVE_TO_RECOGNITION, operation_id)
+                    recognition_ready = False
             self.get_logger().info(
                 f'Planning up to {self.retreat_offset[2] * 100.0:.1f} cm '
                 'of vertical lift from PICK'
             )
-            self._send_vertical_retreat(operation_id)
+            try:
+                self._send_vertical_retreat(operation_id)
+            except OperationCancelled:
+                raise
+            except Exception as exc:
+                raise ArmArrivalUnverified(f'Loaded lift unverified: {exc}') from exc
             self._set_state(TaskState.MOVE_TO_CARGO, operation_id)
             self._send_joint_pose(self.cargo_pose, operation_id, 'CARGO')
-            self._set_state(TaskState.DRIVE_TO_PLACE, operation_id)
-            self._set_manual_drive(True, force=True)
-            self.get_logger().info(
-                'Object secured: drive to the delivery area and show an '
-                f'open palm to the camera for {self.open_palm_hold_sec:.1f} '
-                'seconds'
-            )
+            self._on_cargo_ready(operation_id)
         except OperationCancelled:
             return
         except Exception as exc:
@@ -731,6 +724,89 @@ class ControlNode(Node):
                 f'recognition/pick failed: {exc}',
                 auto_home=not isinstance(exc, ActionOutcomeUnknown),
             )
+
+    def _observe_and_close(self, operation_id, recognition_ready):
+        """Observe the current object anew and execute one grasp at the pickup site."""
+        if not recognition_ready:
+            self._send_joint_pose(
+                self.recognition_pose,
+                operation_id,
+                'RECOGNITION',
+            )
+        self._sleep_cancelable(self.recognition_settle, operation_id)
+        self._set_state(TaskState.VISION_SEARCH, operation_id)
+        result = self._find_object(operation_id)
+        point = (float(result.x), float(result.y), float(result.z))
+        with self._lock:
+            self.last_object_point = point
+        self.get_logger().info(
+            'Vision target received in base_link: '
+            f'({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f}) m'
+        )
+
+        targets = None
+        if self.grasp_target_mode == 'profile':
+            try:
+                targets = self._profile_pick_targets(point, operation_id)
+            except (ValueError, TransformException) as exc:
+                if self.pick_enabled:
+                    raise
+                self.get_logger().warn(f'Grasp profile audit rejected target: {exc}')
+
+        if not self.pick_enabled:
+            self.get_logger().warn(
+                'Pick motion skipped safely because pick_enabled=false. '
+                'Returning HOME; set measured calibration/approach/'
+                'retreat offsets before enabling Pick.'
+            )
+            self._set_state(TaskState.RETURN_HOME, operation_id)
+            self._send_joint_pose(self.home_pose, operation_id, 'HOME')
+            self._finish_task(operation_id)
+            return False
+
+        self._set_state(TaskState.PICKING, operation_id)
+        if targets is None:
+            pick_point = self._add_xyz(point, self.pick_calibration)
+            pregrasp = self._add_xyz(pick_point, self.pregrasp_offset)
+        else:
+            pick_point, pregrasp = targets
+        self._send_gripper(self.gripper_open, operation_id, 'OPEN')
+        self._send_cartesian_pose(pregrasp, operation_id, 'PREGRASP')
+        self.get_logger().info(
+            f'Descending {(pregrasp[2] - pick_point[2]) * 100.0:.1f} cm '
+            'from PREGRASP to PICK'
+        )
+        self._send_cartesian_pose(pick_point, operation_id, 'PICK')
+        try:
+            self._send_gripper(self.gripper_closed, operation_id, 'CLOSE', accept_stall=True)
+        except (EmptyGrasp, OperationCancelled, ActionOutcomeUnknown):
+            raise
+        except Exception as exc:
+            raise ActionOutcomeUnknown(f'Gripper CLOSE unverified: {exc}') from exc
+        return True
+
+    def _clear_empty_grasp(self, operation_id):
+        """Open at the missed grasp and verify vertical clearance before sweeping the arm."""
+        self._ensure_active(operation_id)
+        try:
+            self._send_gripper(self.gripper_open, operation_id, 'REOPEN')
+            self._verify_finger_position(
+                operation_id, lambda value: abs(value - self.gripper_open) <= .001, 'REOPEN')
+            self._send_vertical_retreat(operation_id)
+        except OperationCancelled:
+            raise
+        except Exception as exc:
+            raise ArmArrivalUnverified(f'Empty grasp recovery unverified: {exc}') from exc
+
+    def _on_cargo_ready(self, operation_id):
+        """Wait for handover at CARGO with the selected base policy."""
+        self._set_state(TaskState.DRIVE_TO_PLACE, operation_id)
+        self._set_manual_drive(not self.stationary_pick_only, force=True)
+        delivery = 'stay parked' if self.stationary_pick_only else 'drive to the delivery area'
+        self.get_logger().info(
+            f'Object secured: {delivery} and show an '
+            f'open palm to the camera for {self.open_palm_hold_sec:.1f} seconds'
+        )
 
     def _profile_pick_targets(self, point, operation_id):
         """Compute nominal targets while the arm is at recognition."""
@@ -771,7 +847,37 @@ class ControlNode(Node):
             f'support_z={support_z:.4f}, legacy_pick={legacy}, '
             f'profile_contact={contact}, profile_pick={pick}, '
             f'profile_pregrasp={pregrasp} [m]')
+        if self.coke_reach_trial and target == 'coke':
+            return self._preview_coke_approach(pick, pregrasp, operation_id)
         return pick, pregrasp
+
+    def _preview_coke_approach(self, pick, pregrasp, operation_id):
+        """Keep the grasp height and test near-side contacts inside the can radius."""
+        radius = math.hypot(*pregrasp[:2])
+        if radius <= .045:
+            raise ValueError('Invalid can reach for the stationary trial')
+        for inset, setback in ((.005, .025), (0., 0.), (0., .015), (.010, .030), (.015, .035)):
+            contact = (pick[0] - inset * pregrasp[0] / radius,
+                       pick[1] - inset * pregrasp[1] / radius, pick[2])
+            gain = 1. - setback / radius
+            approach = (gain * pregrasp[0], gain * pregrasp[1], pregrasp[2])
+            try:
+                start = self._send_cartesian_pose(approach, operation_id, 'TRIAL_APPROACH',
+                                                  plan_only=True)
+                self._send_cartesian_pose(contact, operation_id, 'TRIAL_PICK',
+                                          start_joints=start, plan_only=True)
+            except RuntimeError as exc:
+                if not str(exc).startswith(('MoveIt TRIAL_APPROACH failed: error=',
+                                            'MoveIt TRIAL_PICK failed: error=')):
+                    raise
+                self.get_logger().info(
+                    f'Coke preview inset={inset:.3f}, setback={setback:.3f} m: {exc}')
+                continue
+            self.get_logger().info(
+                f'Coke preview passed: approach={approach}, pick={contact}, '
+                f'inset={inset:.3f}, setback={setback:.3f} m')
+            return contact, approach
+        raise RuntimeError('No tested high approach produced a plan to the can')
 
     def _release_sequence(self, operation_id: int) -> None:
         try:
@@ -779,7 +885,7 @@ class ControlNode(Node):
             self._sleep_cancelable(self.release_settle, operation_id)
             self._set_state(TaskState.RETURN_HOME, operation_id)
             self._send_joint_pose(self.home_pose, operation_id, 'HOME')
-            self._finish_task(operation_id)
+            self._after_release_home(operation_id)
         except OperationCancelled:
             return
         except Exception as exc:
@@ -789,14 +895,18 @@ class ControlNode(Node):
                 auto_home=not isinstance(exc, ActionOutcomeUnknown),
             )
 
+    def _after_release_home(self, operation_id):
+        self._finish_task(operation_id)
+
     def _home_recovery_sequence(self, operation_id: int) -> None:
         try:
             self._send_joint_pose(self.home_pose, operation_id, 'HOME')
             with self._lock:
+                self._ensure_active(operation_id)
                 self._emergency_active = False
             self._finish_task(operation_id)
             self.get_logger().info(
-                'HOME recovery complete: joystick drive enabled'
+                'HOME recovery complete: ready for a fetch command'
             )
         except OperationCancelled:
             return
@@ -808,13 +918,13 @@ class ControlNode(Node):
             )
 
     def _finish_task(self, operation_id: int) -> None:
-        self._ensure_active(operation_id)
         with self._lock:
+            self._ensure_active(operation_id)
             self.current_target_class = ''
             self.last_object_point = None
             self._publish_target()
-        self._set_state(TaskState.IDLE, operation_id)
-        self._set_manual_drive(True, force=True)
+            self._set_state(TaskState.IDLE, operation_id)
+            self._set_manual_drive(True, force=True)
 
     def _find_object(self, operation_id: int):
         self._wait_for_server(self.vision_client, 'Vision', operation_id)
@@ -971,6 +1081,29 @@ class ControlNode(Node):
             raise ArmArrivalUnverified(f'{label}: {exc}') from exc
         self._verify_arm_arrival(expected, operation_id, label, point)
 
+    def _verify_finger_position(self, operation_id, matches, label):
+        """Require fresh sustained feedback after the gripper action has finished."""
+        start_ns = self.get_clock().now().nanoseconds
+        deadline = time.monotonic() + self.arrival_timeout
+        first_stamp = None
+        while time.monotonic() < deadline:
+            self._ensure_active(operation_id)
+            with self._lock:
+                sample = self._finger_sample
+            if sample is not None:
+                stamp, value = sample
+                age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+                if (stamp >= start_ns and 0 <= age <= self.arrival_max_age
+                        and math.isfinite(value) and matches(value)):
+                    if first_stamp is None or stamp < first_stamp:
+                        first_stamp = stamp
+                    elif (stamp - first_stamp) / 1e9 >= self.arrival_stable:
+                        return value
+                else:
+                    first_stamp = None
+            self._sleep_cancelable(.05, operation_id)
+        raise ActionOutcomeUnknown(f'No confirmed post-action finger position for {label}')
+
     def _send_gripper(
         self,
         position: float,
@@ -999,10 +1132,12 @@ class ControlNode(Node):
         )
         result = response.result
         if accept_stall:
-            valid_grasp = (
-                result.stalled
-                and result.position >= self.grasp_position_threshold
-            )
+            # Humble can return ABORTED for a contact stall when allow_stalling is false.
+            valid_grasp = (response.status in (GoalStatus.STATUS_SUCCEEDED,
+                                               GoalStatus.STATUS_ABORTED)
+                           and result.stalled and not result.reached_goal
+                           and math.isfinite(result.position)
+                           and result.position >= self.grasp_position_threshold)
             if valid_grasp:
                 self.get_logger().info(
                     f'Gripper {label} grasp confirmed: '
@@ -1012,13 +1147,15 @@ class ControlNode(Node):
                 )
                 return
 
-            if result.reached_goal:
-                raise RuntimeError(
-                    f'gripper {label} reached the fully closed target; '
-                    'no object was detected between the fingers'
-                )
+            if (response.status == GoalStatus.STATUS_SUCCEEDED and result.reached_goal
+                    and not result.stalled and math.isfinite(result.position)):
+                # The action can finish inside its goal tolerance before the fingers settle.
+                empty_tolerance = self.grasp_position_threshold - self.gripper_closed
+                measured = self._verify_finger_position(
+                    operation_id, lambda value: abs(value - position) < empty_tolerance, label)
+                raise EmptyGrasp(f'gripper closed empty at {measured:.4f}')
 
-            raise RuntimeError(
+            raise ActionOutcomeUnknown(
                 f'gripper {label} did not confirm a grasp: '
                 f'status={response.status}, position={result.position:.4f}, '
                 f'required>={self.grasp_position_threshold:.4f}, '
@@ -1026,14 +1163,15 @@ class ControlNode(Node):
                 f'reached_goal={result.reached_goal}'
             )
 
-        if response.status == GoalStatus.STATUS_SUCCEEDED:
+        if (response.status == GoalStatus.STATUS_SUCCEEDED and result.reached_goal
+                and not result.stalled and math.isfinite(result.position)):
             self.get_logger().info(
                 f'Gripper {label} complete: position={result.position:.4f}, '
                 f'reached_goal={result.reached_goal}'
             )
             return
 
-        raise RuntimeError(
+        raise ActionOutcomeUnknown(
             f'gripper {label} action failed: status={response.status}, '
             f'position={result.position:.4f}, effort={result.effort:.3f}, '
             f'stalled={result.stalled}, reached_goal={result.reached_goal}'
@@ -1044,7 +1182,10 @@ class ControlNode(Node):
         point: Tuple[float, float, float],
         operation_id: int,
         label: str,
-    ) -> None:
+        *,
+        plan_only: bool = False,
+        start_joints: Optional[Sequence[float]] = None,
+    ) -> Optional[list[float]]:
         self._wait_for_server(
             self.move_group_client,
             'MoveIt',
@@ -1058,9 +1199,15 @@ class ControlNode(Node):
         goal.request.max_acceleration_scaling_factor = (
             self.moveit_acceleration_scale
         )
-        goal.planning_options.plan_only = False
-        goal.planning_options.replan = True
+        goal.planning_options.plan_only = plan_only
+        goal.planning_options.replan = not plan_only
         goal.planning_options.replan_attempts = 2
+        if start_joints is not None:
+            if not plan_only:
+                raise ValueError('A synthetic start state is only valid for a planning preview')
+            goal.request.start_state.is_diff = True
+            goal.request.start_state.joint_state.name = list(self.JOINT_NAMES)
+            goal.request.start_state.joint_state.position = list(start_joints)
 
         pose = Pose()
         pose.position.x, pose.position.y, pose.position.z = point
@@ -1118,6 +1265,9 @@ class ControlNode(Node):
             or error_code != MoveItErrorCodes.SUCCESS
         ):
             raise RuntimeError(f'MoveIt {label} failed: error={error_code}')
+        if plan_only:
+            return trajectory_endpoint(response.result.planned_trajectory.joint_trajectory,
+                                       self.JOINT_NAMES)
         self._verify_trajectory_arrival(
             # executed_trajectory is optional measured execution history in
             # MoveIt, not the commanded reference. Compare to the final plan.
@@ -1128,33 +1278,26 @@ class ControlNode(Node):
             f'({point[0]:.3f}, {point[1]:.3f}, {point[2]:.3f})'
         )
 
+    def _fresh_tool_transform(self, not_before_ns=0):
+        """Require timestamped tool feedback for the lift clearance check."""
+        transform = self.tf_buffer.lookup_transform(
+            self.base_frame, self.end_effector_link, Time())
+        stamp = Time.from_msg(transform.header.stamp).nanoseconds
+        age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+        if (stamp <= 0 or stamp < not_before_ns or not 0 <= age <= self.arrival_max_age
+                or not math.isfinite(transform.transform.translation.z)):
+            raise ArmArrivalUnverified('Missing fresh tool height for lift')
+        return transform
+
     def _send_vertical_retreat(self, operation_id: int) -> None:
         """Execute the collision-checked vertical path MoveIt can compute."""
         self._ensure_active(operation_id)
-        try:
-            transform = self.tf_buffer.lookup_transform(
-                self.base_frame,
-                self.end_effector_link,
-                Time(),
-                timeout=Duration(seconds=1.0),
-            )
-        except TransformException as exc:
-            self.get_logger().warn(
-                f'RETREAT skipped: tool pose is unavailable: {exc}'
-            )
-            return
-
+        transform = self._fresh_tool_transform()
         with self._lock:
-            joints = (
-                list(self._current_joint_positions)
-                if self._current_joint_positions is not None
-                else None
-            )
-        if joints is None:
-            self.get_logger().warn(
-                'RETREAT skipped: current arm joint states are unavailable'
-            )
-            return
+            if (self._current_joint_positions is None or
+                    time.monotonic() - self._joint_received_at > self.arrival_max_age):
+                raise ArmArrivalUnverified('Missing fresh arm state for lift')
+            joints = list(self._current_joint_positions)
 
         waypoint = Pose()
         waypoint.position.x = transform.transform.translation.x
@@ -1168,10 +1311,7 @@ class ControlNode(Node):
         while not self.cartesian_path_client.wait_for_service(timeout_sec=0.1):
             self._ensure_active(operation_id)
             if time.monotonic() >= deadline:
-                self.get_logger().warn(
-                    'RETREAT skipped: Cartesian path service is unavailable'
-                )
-                return
+                raise ArmArrivalUnverified('Cartesian path service unavailable')
 
         request = GetCartesianPath.Request()
         request.header.frame_id = self.base_frame
@@ -1189,30 +1329,16 @@ class ControlNode(Node):
             self.moveit_acceleration_scale
         )
 
-        try:
-            response = self._wait_future(
-                self.cartesian_path_client.call_async(request),
-                operation_id,
-                'MoveIt RETREAT Cartesian plan',
-                self.result_timeout,
-            )
-        except OperationCancelled:
-            raise
-        except Exception as exc:
-            self.get_logger().warn(f'RETREAT planning failed: {exc}')
-            return
-        if (
-            response.error_code.val != MoveItErrorCodes.SUCCESS
-            or not math.isfinite(response.fraction)
-            or response.fraction <= 0.0
-            or len(response.solution.joint_trajectory.points) < 2
-        ):
-            self.get_logger().warn(
-                'RETREAT skipped: MoveIt returned no executable path: '
-                f'fraction={response.fraction:.3f}, '
-                f'error={response.error_code.val}'
-            )
-            return
+        response = self._wait_future(
+            self.cartesian_path_client.call_async(request), operation_id,
+            'MoveIt RETREAT Cartesian plan', self.result_timeout)
+        if (response.error_code.val != MoveItErrorCodes.SUCCESS
+                or not 0 < response.fraction <= 1
+                or response.fraction * self.retreat_offset[2] < self.retreat_min_lift
+                or len(response.solution.joint_trajectory.points) < 2):
+            raise ArmArrivalUnverified(
+                f'Insufficient lift plan: fraction={response.fraction:.3f}, '
+                f'minimum={self.retreat_min_lift:.3f} m')
 
         if response.fraction < 0.999:
             self.get_logger().warn(
@@ -1249,8 +1375,15 @@ class ControlNode(Node):
                 'MoveIt RETREAT execution failed: '
                 f'error={execution.result.error_code.val}'
             )
+        completed_ns = self.get_clock().now().nanoseconds
         self._verify_trajectory_arrival(
             response.solution.joint_trajectory, operation_id, 'RETREAT')
+        after = self._fresh_tool_transform(not_before_ns=completed_ns)
+        measured = after.transform.translation.z - transform.transform.translation.z
+        if measured < self.retreat_min_lift:
+            raise ArmArrivalUnverified(
+                f'Feedback lift {measured:.3f} m below {self.retreat_min_lift:.3f} m')
+        self.get_logger().info(f'RETREAT feedback lift: {measured:.3f} m')
         self.get_logger().info(
             'RETREAT completed: executed '
             f'{response.fraction * 100.0:.1f}% of the requested '
@@ -1276,8 +1409,9 @@ class ControlNode(Node):
         operation_id: int,
         label: str,
     ):
-        self._ensure_active(operation_id)
-        future = client.send_goal_async(goal)
+        with self._lock:
+            self._ensure_active(operation_id)
+            future = client.send_goal_async(goal)
         try:
             goal_handle = self._wait_future(
                 future,
@@ -1409,9 +1543,13 @@ class ControlNode(Node):
                 if self._current_joint_positions is not None
                 else None
             )
-        if positions is None:
+            now_ns = self.get_clock().now().nanoseconds
+            fresh = (self._joint_stamp_ns > 0 and
+                     0 <= (now_ns - self._joint_stamp_ns) / 1e9 <= self.arrival_max_age and
+                     time.monotonic() - self._joint_received_at <= self.arrival_max_age)
+        if positions is None or not fresh:
             self.get_logger().warn(
-                'No joint_states received; arm hold trajectory was not sent'
+                'No fresh joint_states; arm hold trajectory was not sent'
             )
             return
         trajectory = JointTrajectory()
@@ -1441,9 +1579,9 @@ class ControlNode(Node):
         new_state: TaskState,
         operation_id: Optional[int] = None,
     ) -> None:
-        if operation_id is not None:
-            self._ensure_active(operation_id)
         with self._lock:
+            if operation_id is not None:
+                self._ensure_active(operation_id)
             old_state = self.state
             self.state = new_state
             if old_state != new_state:
@@ -1457,18 +1595,19 @@ class ControlNode(Node):
     def _restore_state_authority(self) -> None:
         with self._lock:
             enabled = manual_drive_allowed(self.state)
-        self._set_manual_drive(enabled, force=True)
+            self._set_manual_drive(enabled, force=True)
 
     def _set_manual_drive(self, enabled: bool, force: bool = False) -> None:
         with self._lock:
+            enabled = enabled and not self.stationary_pick_only and not self._joy_disconnected
             changed = enabled != self._manual_drive_enabled
             self._manual_drive_enabled = enabled
-        if changed or force:
-            message = Bool()
-            message.data = enabled
-            self.manual_drive_publisher.publish(message)
-        if not enabled:
-            self._publish_zero_velocity()
+            if changed or force:
+                message = Bool()
+                message.data = enabled
+                self.manual_drive_publisher.publish(message)
+            if not enabled:
+                self._publish_zero_velocity()
 
     def _base_safety_loop(self) -> None:
         if not self._manual_drive_enabled:
@@ -1508,18 +1647,18 @@ class ControlNode(Node):
         message: str,
         auto_home: bool = True,
     ) -> None:
-        try:
-            self._ensure_active(operation_id)
-        except OperationCancelled:
-            return
-        self._cancel_active_goals()
-        self._publish_zero_velocity()
-        self._set_state(TaskState.ERROR, operation_id)
-        self.get_logger().error(message)
-        if not auto_home:
-            self._set_manual_drive(True, force=True)
-            return
-        self._set_manual_drive(False, force=True)
+        with self._lock:
+            try:
+                self._ensure_active(operation_id)
+            except OperationCancelled:
+                return
+            self._cancel_active_goals()
+            self._publish_zero_velocity()
+            self._set_state(TaskState.ERROR, operation_id)
+            self.get_logger().error(message)
+            self._set_manual_drive(not auto_home, force=True)
+            if not auto_home:
+                return
         try:
             self._set_state(TaskState.RETURN_HOME, operation_id)
             self.get_logger().warn('Operation failed: returning arm HOME')
@@ -1528,13 +1667,14 @@ class ControlNode(Node):
         except OperationCancelled:
             return
         except Exception as exc:
-            try:
-                self._ensure_active(operation_id)
+            with self._lock:
+                try:
+                    self._ensure_active(operation_id)
+                except OperationCancelled:
+                    return
                 self._cancel_active_goals()
                 self._set_state(TaskState.ERROR, operation_id)
-            except OperationCancelled:
-                return
-            self._set_manual_drive(True, force=True)
+                self._set_manual_drive(True, force=True)
             self.get_logger().error(
                 f'Automatic HOME recovery failed: {exc}. '
                 'Press X to retry HOME.'

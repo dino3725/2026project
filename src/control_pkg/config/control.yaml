@@ -67,6 +67,7 @@ control_node:
     moveit_planning_time_sec: 3.0
     moveit_velocity_scale: 0.10
     moveit_acceleration_scale: 0.10
+    retreat_min_lift_m: 0.030  # minimum planned and feedback lift before CARGO
     retreat_cartesian_step_m: 0.005  # 5 mm spacing along the vertical lift
     retreat_joint_jump_rad: 0.35    # reject abrupt joint changes
     action_server_timeout_sec: 10.0

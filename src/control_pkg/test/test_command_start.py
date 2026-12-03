@@ -71,7 +71,7 @@ def test_a_button_repeats_last_target_when_idle():
     """The A button remains available as a manual retry."""
     events = []
     node = SimpleNamespace(
-        _previous_buttons=[],
+        _joy_disconnected=False, _previous_buttons=[],
         recognition_button_index=0,
         release_button_index=1,
         home_button_index=2,

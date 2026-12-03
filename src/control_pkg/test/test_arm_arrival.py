@@ -182,6 +182,7 @@ def test_failed_arrival_prevents_descent_close_and_automatic_home():
         _send_cartesian_pose=Mock(side_effect=ArmArrivalUnverified('bad arrival')),
         _fail_operation=Mock(),
     )
+    node._observe_and_close = ControlNode._observe_and_close.__get__(node)
     ControlNode._recognition_pick_sequence(node, 1)
     assert node._send_cartesian_pose.call_count == 1
     assert node._send_gripper.call_count == 1  # Existing initial OPEN only.
@@ -221,3 +222,41 @@ def test_cancelable_sleep_handles_deadline_crossed_between_clock_reads(monkeypat
     ControlNode._sleep_cancelable(node, 1.0, 7)
     sleeper.assert_called_once_with(0.0)
     node._ensure_active.assert_called_once_with(7)
+
+
+def test_teaching_previews_cartesian_motion_from_previous_planned_endpoint():
+    """A preview uses the supplied start and returns joints without arrival checks."""
+    names = ControlNode.JOINT_NAMES
+    endpoint = [.1, -.3, .2, .4]
+    path = SimpleNamespace(joint_names=names, points=[SimpleNamespace(positions=endpoint)])
+    node = SimpleNamespace(
+        JOINT_NAMES=names, _wait_for_server=Mock(), move_group_client=Mock(),
+        move_group_name='arm', moveit_planning_time=3., moveit_velocity_scale=.1,
+        moveit_acceleration_scale=.1, pick_orientation=[0., 0., 0., 1.], base_frame='base_link',
+        end_effector_link='end_effector_link', position_tolerance=.01,
+        use_orientation_constraint=False, _send_goal=Mock(), _verify_trajectory_arrival=Mock(),
+        _wait_result=Mock(return_value=SimpleNamespace(status=4, result=SimpleNamespace(
+            error_code=SimpleNamespace(val=1), planned_trajectory=SimpleNamespace(
+                joint_trajectory=path)))))
+    start = [.0, -.25, .2, .3]
+    planned = ControlNode._send_cartesian_pose(
+        node, (.25, 0., .2), 7, 'preview', plan_only=True, start_joints=start)
+    assert planned == endpoint
+    goal = node._send_goal.call_args.args[1]
+    assert goal.planning_options.plan_only
+    assert list(goal.request.start_state.joint_state.position) == start
+    node._verify_trajectory_arrival.assert_not_called()
+
+
+@pytest.mark.parametrize('age', [.1, 1.])
+def test_arm_hold_uses_only_recent_joint_stamps(age):
+    import time
+
+    node = SimpleNamespace(
+        _lock=threading.RLock(), JOINT_NAMES=ControlNode.JOINT_NAMES,
+        _current_joint_positions=[0.] * 4, _joint_received_at=time.monotonic(),
+        _joint_stamp_ns=int((2 - age) * 1e9), arrival_max_age=.5,
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=2_000_000_000)),
+        arm_hold_publisher=Mock(), get_logger=Mock(), _set_duration=Mock())
+    ControlNode._publish_arm_hold(node)
+    assert node.arm_hold_publisher.publish.called == (age < .5)

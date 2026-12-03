@@ -36,7 +36,7 @@ def make_node(monkeypatch):
     methods = (
         '_send_goal', '_wait_result', '_wait_future', '_ensure_active',
         '_cancel_active_goals', '_cancel_abandoned_goal', '_fail_operation',
-        '_recognition_pick_sequence', '_release_sequence',
+        '_recognition_pick_sequence', '_observe_and_close', '_release_sequence',
     )
     for name in methods:
         setattr(node, name, MethodType(getattr(ControlNode, name), node))

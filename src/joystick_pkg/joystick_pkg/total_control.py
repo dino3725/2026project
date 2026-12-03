@@ -1,5 +1,7 @@
 """Joystick control for TurtleBot base driving only."""
 
+import math
+
 import rclpy
 from geometry_msgs.msg import Twist
 from rclpy.node import Node
@@ -68,8 +70,10 @@ class TotalControl(Node):
         self.manual_drive_enabled = True
         self.neutral_required = True
 
-        self.max_linear_speed = 0.20
-        self.max_angular_speed = 0.60
+        mapping_profile = self.declare_parameter('mapping_drive_profile', False).value
+        self.max_linear_speed = 0.26 if mapping_profile else 0.20
+        self.max_angular_speed = 0.90 if mapping_profile else 0.60
+        self.stick_exponent = 2 if mapping_profile else 3
         self.max_linear_accel = 0.60
         self.max_angular_accel = 1.80
 
@@ -97,6 +101,10 @@ class TotalControl(Node):
         )
         self.get_logger().info(
             'Manipulator and gripper control are disabled in this node.'
+        )
+        self.get_logger().info(
+            f'Joystick limits: {self.max_linear_speed:.2f} m/s, '
+            f'{self.max_angular_speed:.2f} rad/s, stick exponent {self.stick_exponent}'
         )
 
     def _validate_button_parameters(self) -> None:
@@ -159,7 +167,6 @@ class TotalControl(Node):
                 and not self.previous_emergency_stop_pressed
             ):
                 self.stop_base()
-                self.manual_drive_enabled = True
                 self.neutral_required = True
                 self.get_logger().warn(
                     'Emergency stop/Y pressed: base stopped; release the '
@@ -184,12 +191,8 @@ class TotalControl(Node):
                     angular_input = 0.0
 
             if self.manual_drive_enabled and not self.neutral_required:
-                self.target_linear = (
-                    linear_input ** 3
-                ) * self.max_linear_speed
-                self.target_angular = (
-                    angular_input ** 3
-                ) * self.max_angular_speed
+                self.target_linear = self.stick_velocity(linear_input, self.max_linear_speed)
+                self.target_angular = self.stick_velocity(angular_input, self.max_angular_speed)
             else:
                 self.target_linear = 0.0
                 self.target_angular = 0.0
@@ -217,6 +220,7 @@ class TotalControl(Node):
         if (
             now - self.last_joy_time
         ).nanoseconds > int(self.joy_timeout_sec * 1e9):
+            self.neutral_required = True
             self.target_linear = 0.0
             self.target_angular = 0.0
 
@@ -280,6 +284,13 @@ class TotalControl(Node):
         if abs(value) < deadzone:
             return 0.0
         return value
+
+    def stick_velocity(self, value: float, limit: float) -> float:
+        """Shape signed stick travel within the selected velocity limit."""
+        if not math.isfinite(value):
+            return 0.0
+        travel = min(abs(value), 1.0)
+        return math.copysign(travel ** self.stick_exponent * limit, value)
 
     @staticmethod
     def slew(current: float, target: float, max_delta: float) -> float:
