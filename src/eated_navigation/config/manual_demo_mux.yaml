@@ -1,0 +1,11 @@
+twist_mux:
+  ros__parameters:
+    topics:
+      stop:
+        topic: /navigation/pickup_stop
+        timeout: 0.20
+        priority: 255
+      joystick:
+        topic: /navigation/joystick
+        timeout: 0.20
+        priority: 100

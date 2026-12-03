@@ -1,0 +1,31 @@
+# Lab waypoints. Verify delivery parking on the first run.
+# Waiting: stopped scan at the recorded waiting spot.
+# Observation: three stationary scan matches; camera saw markers 23 and 24 here.
+# Pickup A: stationary laser scan registration. Teach the ArUco pose here.
+# Pickup B: stationary laser scan registration.
+# Delivery: local scan match at the recorded delivery spot.
+map: lab_remap_01.yaml
+frame_id: map
+waypoints:
+  waiting:
+    x: 1.509431
+    y: 0.175597
+    yaw: 0.010152
+  observation:
+    x: 3.393087
+    y: 2.073019
+    yaw: 1.604118
+  pickup_a:
+    x: 3.067397
+    y: 2.720645
+    yaw: 1.606989
+    marker_id: 23
+  pickup_b:
+    x: 3.580114
+    y: 2.808877
+    yaw: 1.614272
+    marker_id: 24
+  delivery:
+    x: 3.406587
+    y: 0.411491
+    yaw: -1.578951

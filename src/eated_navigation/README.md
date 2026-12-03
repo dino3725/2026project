@@ -36,6 +36,19 @@ ros2 run eated_navigation check_environment.py
 
 ## 지도 작성 준비
 
+Jetson에서 `./eateded --mapping`을 실행하면 기존 하드웨어와 F710, Cartographer를
+함께 시작한다. HOME과 첫 지도 수신이 확인되면 F710 왼쪽 스틱으로 주행한다.
+매핑용 수동 속도 상한은 0.26 m/s와 0.90 rad/s이며 스틱 절반에서 전진 명령은
+0.065 m/s다. Y와 음성 stop은 기존 제어기가 처리한다. 새 지도를 만드는 동안에는
+자동 픽업 요청이 거절된다. 출발점 주변을 다시 본 뒤 정차하고 매핑이 실행 중인
+상태에서 아래처럼 고유 이름으로 저장한다.
+
+```bash
+source /opt/ros/humble/setup.bash
+export ROS_DOMAIN_ID=37
+ros2 run nav2_map_server map_saver_cli -f "$HOME/2026project/maps/lab_$(date +%Y%m%d_%H%M%S)" --ros-args -p save_map_timeout:=10.0 -p map_subscribe_transient_local:=false
+```
+
 기존 보정 하드웨어를 준비한 뒤 아래를 사용한다. 이 launch 자체는 바퀴 명령을 보내지 않는다.
 실물 실행·수동 이동은 바닥 배치와 주변 정리가 완료된 후 진행한다.
 

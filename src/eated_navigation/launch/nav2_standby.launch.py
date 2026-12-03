@@ -15,7 +15,7 @@ from PIL import Image
 import yaml
 
 
-def keepout_configuration(map_file, mask_file, params_file):
+def keepout_configuration(map_file, mask_file, params_file, autostart=True):
     """Load the aligned binary mask and add filters to the selected robot profile."""
     geometry = yaml.safe_load(map_file.read_text())
     mask = yaml.safe_load(mask_file.read_text())
@@ -29,6 +29,8 @@ def keepout_configuration(map_file, mask_file, params_file):
     params = yaml.safe_load(Path(params_file).read_text())
     for name in ('global_costmap', 'local_costmap'):
         layer = params[name][name]['ros__parameters']
+        if name == 'local_costmap' and layer.pop('eated_local_keepout', True) is False:
+            continue
         keepout_filters = ['keepout', 'keepout_inflation']
         earlier = [item for item in layer.get('filters', []) if item not in keepout_filters]
         layer['filters'] = earlier + keepout_filters
@@ -52,8 +54,9 @@ def keepout_configuration(map_file, mask_file, params_file):
              output='screen'),
         Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
              name='lifecycle_manager_keepout', parameters=[{
-                 'autostart': True, 'node_names': ['keepout_mask_server',
-                                                   'keepout_filter_info_server']}],
+                 'autostart': autostart,
+                 'node_names': ['keepout_mask_server', 'keepout_filter_info_server'],
+             }],
              output='screen'),
     ]
     return output.name, nodes
@@ -72,12 +75,16 @@ def prepare_nav2(context):
     ]))
     mask_arg = LaunchConfiguration('keepout_mask', default='auto').perform(context)
     autostart = LaunchConfiguration('autostart', default='false').perform(context)
+    keepout_autostart = (
+        LaunchConfiguration('keepout_autostart', default='true').perform(context) == 'true'
+    )
     automatic = mask_arg == 'auto'
     mask = (map_file.with_name(map_file.stem + '_keepout.yaml') if automatic
             else Path(mask_arg).expanduser())
     servers = []
     if mask.is_file() or not automatic:
-        params, servers = keepout_configuration(map_file, mask, params.perform(context))
+        params, servers = keepout_configuration(
+            map_file, mask, params.perform(context), autostart=keepout_autostart)
     return [GroupAction([
         # Group remaps precede upstream node remaps in ROS Humble launch_ros.
         SetRemap(src='cmd_vel', dst='/navigation/cmd_vel_raw'),
@@ -100,6 +107,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('map', description='Existing saved map YAML'),
         DeclareLaunchArgument('autostart', default_value='false'),
+        DeclareLaunchArgument('keepout_autostart', default_value='true'),
         DeclareLaunchArgument('keepout_mask', default_value='auto',
                               description='Mask YAML or auto for <map stem>_keepout.yaml'),
         DeclareLaunchArgument('params_file', default_value=PathJoinSubstitution([

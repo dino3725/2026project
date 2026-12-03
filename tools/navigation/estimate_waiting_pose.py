@@ -83,8 +83,8 @@ def estimate(points, distance, resolution, origin, near=None):
     return best, results, len(agreement)
 
 
-def receive_scan():
-    """Read one current scan without publishing a movement command."""
+def receive_scans(count):
+    """Read distinct, recent laser frames while parked."""
     import rclpy
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
@@ -93,16 +93,49 @@ def receive_scan():
     rclpy.init()
     node = Node('waiting_pose_scan_reader')
     received = []
-    node.create_subscription(LaserScan, '/scan', received.append,
+
+    def on_scan(message):
+        stamp = message.header.stamp
+        age = node.get_clock().now().nanoseconds - (stamp.sec * 10**9 + stamp.nanosec)
+        if message.header.frame_id == 'base_scan' and 0 <= age <= 500_000_000:
+            received.append(message)
+    node.create_subscription(LaserScan, '/scan', on_scan,
                              qos_profile_sensor_data)
     deadline = node.get_clock().now().nanoseconds + int(10e9)
-    while not received and node.get_clock().now().nanoseconds < deadline:
+    while len(received) < count and node.get_clock().now().nanoseconds < deadline:
         rclpy.spin_once(node, timeout_sec=0.1)
     node.destroy_node()
     rclpy.shutdown()
-    if not received:
-        raise RuntimeError('No /scan message received')
-    return received[-1]
+    if len(received) < count:
+        raise RuntimeError('Insufficient fresh base_scan frames')
+    return received
+
+
+def receive_scan():
+    """Read a single current laser frame."""
+    return receive_scans(1)[0]
+
+
+def match_scan(scan, distance, resolution, origin, near, check_global):
+    """Estimate the base pose and flag ambiguous matches."""
+    points = scan_points(scan.ranges, scan.angle_min, scan.angle_increment)
+    # base_scan is 24 mm behind base_link in the adopted robot model.
+    points[:, 0] -= 0.024
+    best, candidates, agreement = estimate(points, distance, resolution, origin, near=near)
+    ambiguous = agreement < 2 or best['score_m'] > (.06 if near else .18)
+    if near and check_global:
+        _, global_candidates, _ = estimate(points, distance, resolution, origin)
+        ambiguous = ambiguous or any(
+            item['score_m'] <= best['score_m'] + .02
+            and (math.hypot(item['x'] - best['x'], item['y'] - best['y']) > .25
+                 or abs(math.remainder(item['yaw'] - best['yaw'], math.tau)) > .35)
+            for item in global_candidates
+        )
+    stamp = scan.header.stamp
+    report = {'scan_stamp_ns': stamp.sec * 10**9 + stamp.nanosec, 'best': best,
+              'independent_search_agreement': agreement,
+              'candidates': candidates, 'scan_points': int(points.shape[0])}
+    return report, ambiguous
 
 
 def main():
@@ -112,24 +145,16 @@ def main():
     parser.add_argument('--output', type=Path,
                         default=Path('log/waiting_pose_estimate.json'))
     parser.add_argument('--near', nargs=3, type=float, metavar=('X', 'Y', 'YAW'))
+    parser.add_argument('--scans', type=int, choices=(1, 3), default=1)
     args = parser.parse_args()
-    scan = receive_scan()
-    points = scan_points(scan.ranges, scan.angle_min, scan.angle_increment)
-    # base_scan is 24 mm behind base_link in the adopted robot model.
-    points[:, 0] -= 0.024
-    distance, resolution, origin = load_distance_map(args.map.resolve())
-    best, candidates, agreement = estimate(points, distance, resolution, origin, near=args.near)
-    ambiguous = agreement < 2 or best['score_m'] > (.06 if args.near else .18)
-    if args.near:
-        _, global_candidates, _ = estimate(points, distance, resolution, origin)
-        ambiguous = ambiguous or any(
-            item['score_m'] <= best['score_m'] + .02
-            and (math.hypot(item['x'] - best['x'], item['y'] - best['y']) > .25
-                 or abs(math.remainder(item['yaw'] - best['yaw'], math.tau)) > .35)
-            for item in global_candidates
-        )
-    report = {'best': best, 'independent_search_agreement': agreement,
-              'candidates': candidates, 'scan_points': int(points.shape[0])}
+    scans = receive_scans(args.scans)
+    grid = load_distance_map(args.map.resolve())
+    # The caller monitors stationary odometry throughout this short scan batch.
+    results = [match_scan(scan, *grid, args.near, check_global=(index == 0))
+               for index, scan in enumerate(scans)]
+    ambiguous = any(invalid for _, invalid in results)
+    report = results[0][0] if args.scans == 1 else [report for report, _ in results]
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report, indent=2))

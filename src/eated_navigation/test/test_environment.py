@@ -108,6 +108,15 @@ def test_keepout_uses_both_costmaps_and_preserves_robot_settings(tmp_path):
         assert params['plugins'] == layers['plugins']
         assert params['filters'] == ['other', 'keepout', 'keepout_inflation']
         assert params['keepout_inflation'] == layers['inflation_layer']
+    modified = {area: {area: {'ros__parameters': dict(layers)}} for area in areas}
+    modified['local_costmap']['local_costmap']['ros__parameters']['eated_local_keepout'] = False
+    profile.write_text(yaml.safe_dump(modified))
+    trial_file, _ = module.keepout_configuration(physical, mask, profile)
+    trial = yaml.safe_load(Path(trial_file).read_text())
+    local = trial['local_costmap']['local_costmap']['ros__parameters']
+    assert local['filters'] == ['other']
+    assert local['plugins'] == layers['plugins']
+    assert 'keepout' in trial['global_costmap']['global_costmap']['ros__parameters']['filters']
     Image.new('L', (7, 8)).save(mask.with_suffix('.pgm'))
     with pytest.raises(ValueError, match='dimensions'):
         module.prepare_nav2(context)
@@ -150,3 +159,18 @@ def test_reviewed_route_validates_clearance_and_goal(tmp_path):
         file.write_text(json.dumps({**route, **change}))
         with pytest.raises(ValueError, match='exceeds trial limits'):
             load_route(file)
+
+
+@pytest.mark.parametrize('tree,controller', [('short_trial', 'FollowPath'),
+                                              ('pickup_b_approach', 'PickupApproach')])
+def test_travel_replans_with_a_bounded_stationary_retry(tree, controller):
+    import xml.etree.ElementTree as ET
+
+    recovery = ET.parse(ROOT / 'config' / (tree + '.xml')).find('.//RecoveryNode')
+    assert recovery.attrib['number_of_retries'] == '1'
+    replan = recovery.find('PipelineSequence/RateController')
+    assert replan.attrib['hz'] == '1.0'
+    assert replan.find('ComputePathToPose').attrib['path'] == '{path}'
+    follow = recovery.find('PipelineSequence/FollowPath')
+    assert follow.attrib['controller_id'] == controller and follow.attrib['path'] == '{path}'
+    assert recovery.find('Wait') is not None
