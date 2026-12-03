@@ -367,15 +367,25 @@ def test_a_marker_trial_can_start_at_waiting(monkeypatch):
 def test_a_delivery_roundtrip_includes_delivery_and_regular_recognition(tmp_path, monkeypatch):
     nav_map = auto.WORKSPACE / 'maps/lab_remap_01.yaml'
     sites = yaml.safe_load(nav_map.with_name('lab_remap_01_waypoints.yaml').read_text())['waypoints']
-    (tmp_path / 'waiting_pose_estimate.json').write_text(json.dumps({'best': sites['waiting']}))
-    monkeypatch.setattr(auto, 'run_pose_estimator', lambda *args: None)
-    auto.prepare_pickup(tmp_path, navigation_map=nav_map, auto_delivery=True,
-                        navigation_check_b=True, marker_pick_site='a', b_marker_pick=True,
-                        b_view_comparison=True, scan_guarded_turn=True, voice_roundtrip=True)
+    estimator = Mock(side_effect=AssertionError('unexpected startup lidar fit'))
+    monkeypatch.setattr(auto, 'run_pose_estimator', estimator)
+    seed = auto.prepare_pickup(tmp_path, navigation_map=nav_map, auto_delivery=True,
+                               navigation_check_b=True, marker_pick_site='a', b_marker_pick=True,
+                               b_view_comparison=True, voice_roundtrip=True)
+    assert seed == tuple(sites['waiting'][k] for k in ('x', 'y', 'yaw'))
+    estimator.assert_not_called()
     cfg = yaml.safe_load((tmp_path / 'pickup_control.yaml').read_text())['control_node']['ros__parameters']
-    assert cfg['voice_roundtrip'] and cfg['auto_delivery'] and not cfg['start_at_observation']
+    assert cfg['supervised_a_roundtrip'] and cfg['voice_roundtrip'] and cfg['auto_delivery']
+    assert not cfg['start_at_observation']
     assert cfg['delivery_xy_yaw'] == [sites['delivery'][k] for k in ('x', 'y', 'yaw')]
     assert cfg['home_nav_footprint'] and 'recognition_pose_deg' not in cfg
+    nav = yaml.safe_load((tmp_path / 'pickup_nav2.yaml').read_text())
+    local = nav['local_costmap']['local_costmap']['ros__parameters']
+    assert local['eated_local_keepout'] is False and local['voxel_layer']['observation_sources'] == 'scan'
+    for name in ('ObservationTransit', 'PickupApproach'):
+        rpp = nav['controller_server']['ros__parameters'][name]
+        assert rpp['use_collision_detection'] and rpp['max_allowed_time_to_collision_up_to_carrot'] == 0.
+    assert 'eated_local_keepout' not in nav['global_costmap']['global_costmap']['ros__parameters']
 
 
 def test_a_waiting_transit_uses_turn_then_follow_and_checks_goal_yaw(tmp_path, monkeypatch):
@@ -394,6 +404,7 @@ def test_a_waiting_transit_uses_turn_then_follow_and_checks_goal_yaw(tmp_path, m
     assert follow.attrib['controller_id'] in params['controller_plugins']
     assert follow.attrib['goal_checker_id'] == 'general_goal_checker'
     assert transit['use_rotate_to_heading'] and transit['use_collision_detection']
+    assert 'max_allowed_time_to_collision_up_to_carrot' not in transit
     assert transit['desired_linear_vel'] == auto.AUTO_LINEAR_LIMIT_M_S
 
 

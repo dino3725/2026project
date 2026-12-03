@@ -64,6 +64,7 @@ class PickupControl(ControlNode):
     """Drive to pickup at HOME and optionally drive to delivery at CARGO."""
 
     voice_roundtrip = False
+    supervised_a_roundtrip = False
     stop_after_backup = False
     _transit_handle = None
     _transit_pause = None
@@ -83,6 +84,7 @@ class PickupControl(ControlNode):
         self.marker_audit = self.declare_parameter('marker_view_audit', False).value
         self.stop_after_backup = self.declare_parameter('stop_after_backup', False).value
         self.voice_roundtrip = self.declare_parameter('voice_roundtrip', False).value
+        self.supervised_a_roundtrip = self.declare_parameter('supervised_a_roundtrip', False).value
         self.mapping_only = self.declare_parameter('mapping_only', False).value
         self.navigation_check_b = self.declare_parameter('navigation_check_b', False).value
         self.marker_parking_trial = self.declare_parameter('marker_parking_trial', 0).value
@@ -494,7 +496,7 @@ class PickupControl(ControlNode):
                 return False, 'Controller must be IDLE'
             try:
                 origin = self.observation if self.start_at_observation else self.waiting
-                if self.assume_observation:
+                if self.assume_observation or self.supervised_a_roundtrip:
                     self._check_drive()
                 elif self.view_stage_start:
                     self._require_pose(self._check_drive(), self.view_stage_start, .08, .16)
@@ -513,7 +515,8 @@ class PickupControl(ControlNode):
                 self._set_manual_drive(False, force=True)
                 self._set_state(TaskState.DRIVE_TO_PICKUP)
                 self._start_operation(self._wait_for_route_start)
-                return True, f'Waiting at rest for the registered start: {exc}'
+                reason = 'stationary feedback' if self.supervised_a_roundtrip else 'the registered start'
+                return True, f'Waiting at rest for {reason}: {exc}'
             self._set_manual_drive(False, force=True)
             self._set_state(TaskState.DRIVE_TO_PICKUP)
             self._start_operation(self._empty_roundtrip_sequence if self.empty_roundtrip
@@ -525,7 +528,8 @@ class PickupControl(ControlNode):
         try:
             while True:
                 pose = self._wait_transit_pose(op)
-                if (math.dist(pose[:2], origin[:2]) <= .15 and
+                if self.supervised_a_roundtrip or (
+                        math.dist(pose[:2], origin[:2]) <= .15 and
                         abs(math.remainder(pose[2]-origin[2], math.tau)) <= .20):
                     self._check_route_b_sequence(op)
                     return
@@ -1482,8 +1486,9 @@ class PickupControl(ControlNode):
             with self._lock:
                 self._ensure_active(operation_id)
                 start = parked or self._check_drive()
-                self._require_pose(start, origin, .04 if alignment else (.12 if carrying else .20),
-                                   .08 if alignment else (.20 if carrying else .26))
+                if origin is not None:
+                    self._require_pose(start, origin, .04 if alignment else (.12 if carrying else .20),
+                                       .08 if alignment else (.20 if carrying else .26))
                 if (self.stopped_since is None
                         or time.monotonic() - self.stopped_since < 0.3):
                     raise RuntimeError('Robot must be stationary before navigation')

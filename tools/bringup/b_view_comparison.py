@@ -238,10 +238,23 @@ def approach_registered_a(node, op, interrupted):
     saved = relative_pose(prior, site)
     start = node._parking_odom()
     far = relative_pose(start, far_odom) if far_odom is not None else None
+    candidates = a_entry_candidates(saved, near, far)
+    if node.supervised_a_roundtrip:
+        if candidates and candidates[0][0] != 'registered':
+            name, target = candidates[0]
+            goal = compose(prior, target)
+            node.get_logger().info(f'A entry: {name}, map goal={goal}')
+            try:
+                return node._drive_to_waypoint(
+                    op, prior, goal, carrying=False, optional_staging=True,
+                    waypoint_label='A marker parking', behavior_tree=node.pickup_approach_tree)
+            except StagingUnavailable:
+                return finish_with_nav2()
+        return finish_with_nav2()
     scene = node._parking_scene()
     if scene is not None:
         _, grid, resolution, origin, corners = scene
-        for name, target in a_entry_candidates(saved, near, far):
+        for name, target in candidates:
             if not clear_parking_entry(grid, resolution, origin, corners, start, target):
                 continue
             heading = math.atan2(target[1], target[0])
@@ -346,7 +359,8 @@ def run_comparison(node, op, interrupted):
     if not node.start_at_observation:
         transit_tree = (str(Path(node.tree).with_name('observation_transit.xml'))
                         if node.marker_pick_site == 'a' else None)
-        if not node._drive_to_waypoint(op, node.waiting, node.observation, carrying=False,
+        origin = None if node.supervised_a_roundtrip else node.waiting
+        if not node._drive_to_waypoint(op, origin, node.observation, carrying=False,
                                        waypoint_label='observation', behavior_tree=transit_tree):
             return
     node._check_parked_drive(op)

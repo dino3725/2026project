@@ -907,7 +907,7 @@ def test_voice_a_entry_reroutes_from_current_pose_without_replaying_staging(monk
     import b_view_comparison as trial
 
     site, stage = (.3, 0., 0.), (0., 0., 0.)
-    node = Mock(pickup=site, pickup_approach_tree='pickup.xml')
+    node = Mock(pickup=site, pickup_approach_tree='pickup.xml', supervised_a_roundtrip=False)
     node._check_parked_drive.return_value = node._parking_odom.return_value = stage
     node._parking_scene.return_value = None if result == 'no-grid' else (1, None, .025, (0., 0.), [])
     node._drive_to_waypoint.side_effect = [True, False]
@@ -932,6 +932,38 @@ def test_voice_a_entry_reroutes_from_current_pose_without_replaying_staging(monk
     if result != 'clear':
         start = (.14, 0., 0.) if result == 'interrupted' else stage
         assert node._drive_to_waypoint.call_args_list[1].args == (3, start, site)
+
+
+@pytest.mark.parametrize('result', ['arrived', 'replan', 'cancelled'])
+def test_supervised_marker_entry_uses_map_goal_and_respects_cancellation(monkeypatch, result):
+    import b_view_comparison as trial
+
+    stage = (1., 2., math.pi / 2)
+    site = (1., 2.30, math.pi / 2)
+    node = Mock(pickup=site, pickup_approach_tree='pickup.xml', supervised_a_roundtrip=True)
+    node._check_parked_drive.return_value = stage
+    node._parking_odom.return_value = (0., 0., 0.)
+    marker_result = {'arrived': True, 'replan': trial.StagingUnavailable(), 'cancelled': False}
+    node._drive_to_waypoint.side_effect = [True, marker_result[result], True]
+    monkeypatch.setattr(trial, 'observe', Mock(return_value=(.44, 0., math.pi)))
+    assert trial.approach_registered_a(node, 3, pickup_control.ParkingReplan) == (result != 'cancelled')
+    node._parking_scene.assert_not_called()
+    assert node._drive_to_waypoint.call_args_list[1].args[2] == pytest.approx((1., 2.28, math.pi / 2))
+    assert node._drive_to_waypoint.call_count == (3 if result == 'replan' else 2)
+    if result == 'replan':
+        assert node._drive_to_waypoint.call_args.args[2] == site
+
+
+def test_supervised_waiting_departure_does_not_recheck_registered_origin(monkeypatch):
+    import b_view_comparison as trial
+
+    node = Mock(supervised_a_roundtrip=True, marker_pick_site='a', start_at_observation=False,
+                resume_a_final=False, view_stage_start=None, tree='short_trial.xml')
+    node._drive_to_waypoint.return_value = False
+    monkeypatch.setattr(trial, 'set_camera_depth', Mock())
+    trial.run_comparison(node, 8, pickup_control.ParkingReplan)
+    assert node._drive_to_waypoint.call_args.args == (8, None, node.observation)
+    node._observe_box_at_stop.assert_not_called()
 
 
 def test_a_entry_distinct_blocked_grids_trigger_replan_before_wheel_command():
@@ -1009,14 +1041,15 @@ def test_live_scan_checks_swept_rear_corner_and_allows_clear_turn():
     assert not swept_scan_clear(np.array([[-.305, .23]]), .8)
 
 
-@pytest.mark.parametrize('target,enabled,expected', [
-    (' coke ', True, True), ('airpod', True, False), ('coke', False, False),
+@pytest.mark.parametrize('target,enabled,supervised,expected', [
+    (' coke ', True, False, True), ('coke', True, True, True),
+    ('airpod', True, True, False), ('coke', False, False, False),
 ])
-def test_voice_roundtrip_requires_waiting_mode_coke_and_idle(target, enabled, expected):
+def test_voice_roundtrip_requires_waiting_mode_coke_and_idle(target, enabled, supervised, expected):
     robot = object.__new__(PickupControl)
     robot.__dict__.update(
         mapping_only=False, navigation_check_b=True, empty_roundtrip=False,
-        voice_roundtrip=enabled, _lock=RLock(), state=TaskState.IDLE,
+        voice_roundtrip=enabled, supervised_a_roundtrip=supervised, _lock=RLock(), state=TaskState.IDLE,
         waiting=(1., 2., .3), start_at_observation=False, assume_observation=False,
         view_stage_start=None, resume_b_parking=False, _check_drive=Mock(return_value=(1., 2., .3)),
         _require_pose=Mock(), stopped_since=0., _set_manual_drive=Mock(),
@@ -1027,7 +1060,11 @@ def test_voice_roundtrip_requires_waiting_mode_coke_and_idle(target, enabled, ex
     robot.command_callback(message)
     assert robot._publish_command_status.call_args.args[0] is expected
     if expected:
-        robot._require_pose.assert_called_once_with(robot.waiting, robot.waiting, .15, .20)
+        robot._check_drive.assert_called_once()
+        if supervised:
+            robot._require_pose.assert_not_called()
+        else:
+            robot._require_pose.assert_called_once_with(robot.waiting, robot.waiting, .15, .20)
         robot._start_operation.assert_called_once_with(robot._check_route_b_sequence)
         robot.command_callback(message)
         assert robot._publish_command_status.call_args.args[0] is False
