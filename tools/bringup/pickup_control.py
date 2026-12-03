@@ -217,7 +217,7 @@ class PickupControl(ControlNode):
         if self.auto_pickup_b:
             self.observation = self._waypoint('observation')
         if self.observe_boxes or self.auto_pickup_b or self.b_view_comparison:
-            targets = ('coke', 'vaseline') if self.supervised_a_roundtrip else ('coke',)
+            targets = self.supported_targets if self.supervised_a_roundtrip else ('coke',)
             self.box_clients = {
                 target: self.create_client(Trigger, f'/vision/observe_{target}_box',
                                            callback_group=self.callback_group)

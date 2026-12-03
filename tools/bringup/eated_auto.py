@@ -929,13 +929,17 @@ def preflight(observer):
     )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(argv=None):
+    """Resolve the default voice round trip and any explicitly selected trial."""
+    parser = argparse.ArgumentParser(
+        description='Jetson 기본 실행: 대기 → 음성 요청 → A/B 상자 선택 → 파지 → 전달 → 대기 복귀')
     parser.add_argument('--dry-run', action='store_true',
                         help='실행 순서만 출력; ROS/하드웨어를 시작하지 않음')
     parser.add_argument('--timeout', type=float, default=90,
                         help='단계별 준비 제한 시간(초, 기본 90)')
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--local-pick', action='store_true',
+                      help='기존 수동 주행·파지 모드 (Nav2 미사용)')
     mode.add_argument('--recognition-audit', action='store_true',
                       help='인식 기록만 수행: Pick 비활성, HOME/인식 자세 이동은 있음')
     mode.add_argument('--grasp-profile-trial', action='store_true',
@@ -994,7 +998,12 @@ def main():
                         help='바퀴 고정, 콜라 접근·파지 연속 경로를 계획한 뒤 실행')
     parser.add_argument('--scan-guarded-turn', action='store_true',
                         help='A 정면 제자리 회전만 실시간 라이다와 오도메트리로 제어')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    # Only common options may accompany an implicit round trip. A standalone
+    # trial modifier must still pass its own mode validation below.
+    common_options = {'dry_run', 'timeout', 'navigation_map'}
+    if not any(value for key, value in vars(args).items() if key not in common_options):
+        args.a_delivery_roundtrip = True
     if args.a_backup_trial and (args.resume_a_final or args.a_marker_pick):
         parser.error('--a-backup-trial selects its own observation start and A target')
     if args.a_delivery_roundtrip or args.a_backup_trial:
@@ -1030,16 +1039,30 @@ def main():
     if args.start_at_observation and not args.navigation_check_b:
         parser.error('The selected start requires --navigation-check-b')
     route_test = args.navigation_check_b or args.empty_roundtrip
-    navigation_enabled = args.auto_pickup or args.auto_pickup_b or args.auto_delivery or route_test
+    args.navigation_enabled = bool(args.auto_pickup or args.auto_pickup_b or args.auto_delivery or route_test)
     if args.align_marker and not (args.auto_pickup or args.auto_delivery):
         parser.error('--align-marker requires --auto-pickup or --auto-delivery')
     if args.observe_boxes and not args.auto_delivery:
         parser.error('--observe-boxes requires --auto-delivery')
-    navigation_map = (args.navigation_map or (
+    args.navigation_map = (args.navigation_map or (
         WORKSPACE / 'maps/lab_remap_01.yaml' if route_test or args.observe_boxes or args.auto_pickup_b else PICKUP_MAP
     )).expanduser().resolve()
     if not 0 < args.timeout <= 600:
         parser.error('--timeout must be between 0 and 600 seconds')
+    if args.navigation_enabled and not args.dry_run:
+        navigation_map = args.navigation_map
+        for path in (navigation_map,
+                     navigation_map.with_name(navigation_map.stem + '_keepout.yaml'),
+                     navigation_map.with_name(navigation_map.stem + '_waypoints.yaml')):
+            if not path.is_file():
+                parser.error(f'주행 설정 파일 없음: {path}')
+    return args
+
+
+def main():
+    args = parse_args()
+    navigation_map = args.navigation_map
+    navigation_enabled = args.navigation_enabled
     if args.dry_run:
         import shlex
         audit = WORKSPACE / 'log/AUDIT_RUN' if args.recognition_audit else None
@@ -1057,13 +1080,6 @@ def main():
               '주의: 실제 실행 시 control 단계에서 기존 HOME 동작 실행')
         print('주의: 공급 하드웨어 드라이버는 종료 시에도 자체 복귀/집게 초기화 수행')
         return 0
-
-    if navigation_enabled:
-        for path in (navigation_map,
-                     navigation_map.with_name(navigation_map.stem + '_keepout.yaml'),
-                     navigation_map.with_name(navigation_map.stem + '_waypoints.yaml')):
-            if not path.is_file():
-                parser.error(f'주행 설정 파일 없음: {path}')
 
     (WORKSPACE / 'log').mkdir(exist_ok=True)
     lock = (WORKSPACE / 'log/eateded.lock').open('w')

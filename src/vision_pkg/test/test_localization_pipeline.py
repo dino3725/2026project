@@ -91,8 +91,9 @@ def test_frontend_warms_after_each_image_size_switch(module, monkeypatch):
         sys.modules.pop('vision_pkg.vision_node2', None)
 
 
-@pytest.mark.parametrize('target,marker', [('vaseline', 23), ('coke', 24)])
-def test_box_service_votes_only_for_requested_object(module, monkeypatch, target, marker):
+@pytest.mark.parametrize('left,right', [('vaseline', 'coke'), ('airpod', 'tissue')])
+@pytest.mark.parametrize('marker', [23, 24])
+def test_box_service_votes_only_for_requested_object(module, monkeypatch, left, right, marker):
     """Identify the requested object's marker when both objects are visible."""
     from vision_pkg import box_observation
 
@@ -101,8 +102,9 @@ def test_box_service_votes_only_for_requested_object(module, monkeypatch, target
     monkeypatch.setattr(frontend.rclpy, 'ok', lambda: True)
     monkeypatch.setattr(box_observation, 'box_regions', lambda _: {
         23: (0, 0, 40, 50), 24: (50, 0, 90, 50)})
-    detections = [Detection('vaseline', .9, 10, 10, 20, 30),
-                  Detection('coke', .95, 60, 10, 70, 30)]
+    target = left if marker == 23 else right
+    detections = [Detection(left, .9, 10, 10, 20, 30),
+                  Detection(right, .95, 60, 10, 70, 30)]
     node = SimpleNamespace(
         _state_lock=threading.Lock(), _goal_reserved=False, _box_rgb=None,
         _box_frame_condition=MagicMock(), _validate_frame_age=lambda _: False,

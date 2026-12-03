@@ -426,10 +426,39 @@ def test_a_waiting_transit_uses_turn_then_follow_and_checks_goal_yaw(tmp_path, m
     assert transit['desired_linear_vel'] == auto.AUTO_LINEAR_LIMIT_M_S
 
 
-def test_dry_run_does_not_need_ros_or_create_logs(tmp_path, monkeypatch):
+@pytest.mark.parametrize('common', [[], ['--timeout', '120'], ['--dry-run'],
+                                    ['--dry-run', '--navigation-map', 'custom.yaml']])
+def test_default_is_the_complete_voice_roundtrip(common):
+    args = auto.parse_args(common)
+    assert args == auto.parse_args(['--a-delivery-roundtrip', *common])
+    assert args.navigation_enabled and args.auto_delivery and args.a_delivery_roundtrip
+    assert args.b_marker_pick and args.b_view_comparison and not args.start_at_observation
+    assert not args.a_backup_trial
+
+
+@pytest.mark.parametrize('options', [
+    ['--local-pick'], ['--stationary-pick'], ['--manual-demo'], ['--mapping'],
+    ['--navigation-check-b'], ['--a-backup-trial', '--assume-observation'],
+])
+def test_explicit_modes_do_not_inherit_default_roundtrip(options):
+    args = auto.parse_args(['--dry-run', *options])
+    assert not args.a_delivery_roundtrip
+    assert args.navigation_enabled == (options[0] in ('--navigation-check-b', '--a-backup-trial'))
+
+
+def test_orphan_parking_modifier_cannot_start_the_default_route():
+    with pytest.raises(SystemExit) as error:
+        auto.parse_args(['--resume-a-final', '3', '2', '1'])
+    assert error.value.code == 2
+
+
+def test_dry_run_does_not_need_ros_or_create_logs(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(auto, 'WORKSPACE', tmp_path)
     monkeypatch.setattr(sys, 'argv', ['eateded', '--dry-run'])
     assert auto.main() == 0
+    preview = capsys.readouterr().out
+    assert 'nav2_standby.launch.py' in preview and 'pickup_control.py' in preview
+    assert 'lab_remap_01.yaml' in preview
     assert not (tmp_path / 'log').exists()
 
 

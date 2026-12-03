@@ -88,7 +88,7 @@ ROS 2 Humble 기반의 TurtleBot3 + OpenMANIPULATOR-X 서비스 로봇 프로젝
 | 5. 정밀 정차 문제와 검증 | 같은 정차에도 Nav2와 독립 라이다 대조의 결과가 달랐던 사례, 실제 파지까지의 연결을 보여줍니다. | [B 주차 시험 일지](docs/measurements/pickup_b_parking_2026-11-30.md) |
 | 6. 결과와 한계 | 두 왕복 시간을 구간별 누적 막대로 그리고, 실제 전달 입력과 손바닥 가림, 최신 접근의 재검증 계획을 설명합니다. | [그래프용 CSV](docs/measurements/data/2026-12-03/a_delivery_roundtrips.csv) |
 
-왕복 재현용 Jetson 명령은 `./eateded --a-delivery-roundtrip`입니다. 전체 실행 완료 후 노트북에서 `source ./voice_env.sh`와 `ROS_DOMAIN_ID=37 ros2 launch voice_command_pkg voice_command.launch.py`를 실행합니다. 현장에서 팔만 보여주는 `--stationary-pick`, 조이스틱으로 운전하는 촬영용 `--manual-demo`, 확인 위치부터 후진까지 검증하는 `--a-backup-trial --assume-observation`도 용도별로 분리했습니다. [모드별 준비와 명령](EATED_TERMINALS.md)
+최종 시나리오는 Jetson에서 `./eateded`로 시작합니다. 대기 위치에서 음성 요청을 받으면 확인 위치에서 요청한 물체의 A/B 상자를 고르고 파지·전달 후 대기로 복귀합니다. 콜라·바세린·휴지·에어팟 요청을 지원하며, 전체 실물 왕복을 확인한 물체는 콜라입니다. 전체 실행 완료 후 노트북에서 `source ./voice_env.sh`와 `ROS_DOMAIN_ID=37 ros2 launch voice_command_pkg voice_command.launch.py`를 실행합니다. 현장에서 팔만 보여주는 `--stationary-pick`, 조이스틱으로 운전하는 촬영용 `--manual-demo`, 확인 위치부터 후진까지 검증하는 `--a-backup-trial --assume-observation`도 용도별로 분리했습니다. [모드별 준비와 명령](EATED_TERMINALS.md)
 
 ## 발표용 요약 · 2026-11-27
 
@@ -307,7 +307,7 @@ python3 -m venv --system-site-packages .venv
 
 ## SSH에서 실행하고 노트북 RViz로 보기
 
-Jetson에서 기본 인식·픽업 실행을 한 터미널에서 관리합니다. `--dry-run`으로 순서를 먼저 볼 수 있습니다.
+로봇을 등록된 대기 위치와 방향에 놓고 Jetson에서 음성 요청을 받는 자율주행 왕복을 시작합니다. `--dry-run`으로 순서를 먼저 볼 수 있습니다.
 
 ```bash
 cd ~/2026project
