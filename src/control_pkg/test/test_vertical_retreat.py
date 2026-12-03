@@ -1,6 +1,8 @@
 """Check that the grasp retreat uses reachable vertical segments."""
 
+from copy import deepcopy
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +12,7 @@ from moveit_msgs.msg import MoveItErrorCodes
 from moveit_msgs.srv import GetCartesianPath
 from trajectory_msgs.msg import JointTrajectoryPoint
 
-from control_pkg.control_node import ControlNode
+from control_pkg.control_node import ArmArrivalUnverified, ControlNode
 
 
 class CartesianClient:
@@ -27,13 +29,18 @@ class CartesianClient:
         return request
 
 
-def make_controller(fraction, error_code=MoveItErrorCodes.SUCCESS):
+def make_controller(fraction, error_code=MoveItErrorCodes.SUCCESS, measured=.07):
     """Create only the ROS edges used by the retreat method."""
     transform = TransformStamped()
     transform.transform.translation.x = 0.31
     transform.transform.translation.y = -0.07
     transform.transform.translation.z = 0.12
     transform.transform.rotation.w = 1.0
+    transform.header.stamp.sec = 1
+    after = deepcopy(transform)
+    after.header.stamp.nanosec = 100
+    after.transform.translation.z += measured
+    samples = iter((transform, after))
     planner = CartesianClient()
     response = GetCartesianPath.Response()
     response.error_code.val = error_code
@@ -45,9 +52,11 @@ def make_controller(fraction, error_code=MoveItErrorCodes.SUCCESS):
     calls = []
     controller = SimpleNamespace(
         tf_buffer=SimpleNamespace(
-            lookup_transform=lambda *args, **kwargs: transform
+            lookup_transform=lambda *args, **kwargs: next(samples)
         ),
-        _lock=threading.RLock(),
+        _lock=threading.RLock(), arrival_max_age=.5, _joint_received_at=time.monotonic(),
+        retreat_min_lift=.03,
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=1_000_000_100)),
         _current_joint_positions=[0.1, 0.2, 0.3, 0.4],
         JOINT_NAMES=ControlNode.JOINT_NAMES,
         retreat_offset=(0.0, 0.0, 0.15),
@@ -63,6 +72,7 @@ def make_controller(fraction, error_code=MoveItErrorCodes.SUCCESS):
         cartesian_path_client=planner,
         execute_trajectory_client=SimpleNamespace(),
         _ensure_active=lambda operation_id: None,
+        _verify_trajectory_arrival=lambda *args: None,
         _wait_future=lambda *args: response,
         _wait_for_server=lambda *args: None,
         _send_goal=lambda *args: calls.append(args[1]) or object(),
@@ -77,6 +87,8 @@ def make_controller(fraction, error_code=MoveItErrorCodes.SUCCESS):
             warn=lambda message: None,
         ),
     )
+    controller._fresh_tool_transform = lambda **kw: ControlNode._fresh_tool_transform(
+        controller, **kw)
     return controller, planner, calls
 
 
@@ -104,11 +116,20 @@ def test_partial_cartesian_path_is_executed():
 
 @pytest.mark.parametrize(
     'fraction,error_code',
-    [(0.0, MoveItErrorCodes.SUCCESS), (0.5, MoveItErrorCodes.FAILURE)],
+    [(0.0, MoveItErrorCodes.SUCCESS), (0.10, MoveItErrorCodes.SUCCESS),
+     (0.5, MoveItErrorCodes.FAILURE)],
 )
-def test_no_executable_path_still_allows_cargo(fraction, error_code):
+def test_insufficient_path_blocks_cargo_before_execution(fraction, error_code):
     controller, _, calls = make_controller(fraction, error_code)
 
-    ControlNode._send_vertical_retreat(controller, 1)
-
+    with pytest.raises(ArmArrivalUnverified):
+        ControlNode._send_vertical_retreat(controller, 1)
     assert calls == []
+
+
+@pytest.mark.parametrize('rise', [.0019, -.0047])
+def test_previous_feedback_shortfalls_block_cargo(rise):
+    controller, _, goals = make_controller(1., measured=rise)
+    with pytest.raises(ArmArrivalUnverified, match='Feedback lift'):
+        ControlNode._send_vertical_retreat(controller, 1)
+    assert len(goals) == 1

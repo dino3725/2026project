@@ -1,5 +1,7 @@
 """Joystick control for TurtleBot base driving only."""
 
+import math
+
 import rclpy
 from geometry_msgs.msg import Twist
 from rclpy.node import Node
@@ -15,10 +17,16 @@ class TotalControl(Node):
         super().__init__('total_control_node')
 
         self.declare_parameter('recognition_button_index', 0)
+        self.declare_parameter('release_button_index', 1)
         self.declare_parameter('home_button_index', 2)
         self.declare_parameter('emergency_button_index', 3)
+        self.silent_when_disabled = self.declare_parameter(
+            'silent_when_disabled', False).value
         self.recognition_button_index = int(
             self.get_parameter('recognition_button_index').value
+        )
+        self.release_button_index = int(
+            self.get_parameter('release_button_index').value
         )
         self.home_recovery_button_index = int(
             self.get_parameter('home_button_index').value
@@ -54,6 +62,7 @@ class TotalControl(Node):
         self.latest_axes: list[float] = []
         self.latest_buttons: list[int] = []
 
+        self.previous_release_pressed = False
         self.previous_recognition_pressed = False
         self.previous_home_recovery_pressed = False
         self.previous_emergency_stop_pressed = False
@@ -61,8 +70,10 @@ class TotalControl(Node):
         self.manual_drive_enabled = True
         self.neutral_required = True
 
-        self.max_linear_speed = 0.20
-        self.max_angular_speed = 0.60
+        mapping_profile = self.declare_parameter('mapping_drive_profile', False).value
+        self.max_linear_speed = 0.26 if mapping_profile else 0.20
+        self.max_angular_speed = 0.90 if mapping_profile else 0.60
+        self.stick_exponent = 2 if mapping_profile else 3
         self.max_linear_accel = 0.60
         self.max_angular_accel = 1.80
 
@@ -81,7 +92,7 @@ class TotalControl(Node):
         self.get_logger().info(
             'TurtleBot base joystick control ready: '
             f'A={self.recognition_button_index} repeats the last target; '
-            'B is unused'
+            f'B={self.release_button_index} releases at CARGO and returns HOME'
         )
         self.get_logger().info(
             'Safety buttons: '
@@ -91,18 +102,23 @@ class TotalControl(Node):
         self.get_logger().info(
             'Manipulator and gripper control are disabled in this node.'
         )
+        self.get_logger().info(
+            f'Joystick limits: {self.max_linear_speed:.2f} m/s, '
+            f'{self.max_angular_speed:.2f} rad/s, stick exponent {self.stick_exponent}'
+        )
 
     def _validate_button_parameters(self) -> None:
         button_indices = {
             self.recognition_button_index,
+            self.release_button_index,
             self.home_recovery_button_index,
             self.emergency_stop_button_index,
         }
         if min(button_indices) < 0:
             raise ValueError('button indices must not be negative')
-        if len(button_indices) != 3:
+        if len(button_indices) != 4:
             raise ValueError(
-                'recognition, HOME recovery, and emergency-stop '
+                'recognition, release, HOME recovery, and emergency-stop '
                 'button indices must be different'
             )
 
@@ -134,10 +150,13 @@ class TotalControl(Node):
         emergency_stop_pressed = self.get_button(
             self.emergency_stop_button_index
         )
+        release_pressed = self.get_button(self.release_button_index)
         self._warn_if_button_indices_unavailable()
 
         startup_elapsed = (now - self.start_time).nanoseconds / 1e9
         if startup_elapsed >= 1.0:
+            if release_pressed and not self.previous_release_pressed:
+                self._gate_for_task_button('Release/B')
             if (
                 recognition_pressed
                 and not self.previous_recognition_pressed
@@ -148,7 +167,6 @@ class TotalControl(Node):
                 and not self.previous_emergency_stop_pressed
             ):
                 self.stop_base()
-                self.manual_drive_enabled = True
                 self.neutral_required = True
                 self.get_logger().warn(
                     'Emergency stop/Y pressed: base stopped; release the '
@@ -173,16 +191,13 @@ class TotalControl(Node):
                     angular_input = 0.0
 
             if self.manual_drive_enabled and not self.neutral_required:
-                self.target_linear = (
-                    linear_input ** 3
-                ) * self.max_linear_speed
-                self.target_angular = (
-                    angular_input ** 3
-                ) * self.max_angular_speed
+                self.target_linear = self.stick_velocity(linear_input, self.max_linear_speed)
+                self.target_angular = self.stick_velocity(angular_input, self.max_angular_speed)
             else:
                 self.target_linear = 0.0
                 self.target_angular = 0.0
 
+        self.previous_release_pressed = release_pressed
         self.previous_recognition_pressed = recognition_pressed
         self.previous_home_recovery_pressed = home_recovery_pressed
         self.previous_emergency_stop_pressed = emergency_stop_pressed
@@ -205,9 +220,12 @@ class TotalControl(Node):
         if (
             now - self.last_joy_time
         ).nanoseconds > int(self.joy_timeout_sec * 1e9):
+            self.neutral_required = True
             self.target_linear = 0.0
             self.target_angular = 0.0
 
+        if not self.manual_drive_enabled and self.silent_when_disabled:
+            return
         if not self.manual_drive_enabled or self.neutral_required:
             self.stop_base()
             return
@@ -232,6 +250,7 @@ class TotalControl(Node):
     def _warn_if_button_indices_unavailable(self) -> None:
         required_count = max(
             self.recognition_button_index,
+            self.release_button_index,
             self.home_recovery_button_index,
             self.emergency_stop_button_index,
         ) + 1
@@ -265,6 +284,13 @@ class TotalControl(Node):
         if abs(value) < deadzone:
             return 0.0
         return value
+
+    def stick_velocity(self, value: float, limit: float) -> float:
+        """Shape signed stick travel within the selected velocity limit."""
+        if not math.isfinite(value):
+            return 0.0
+        travel = min(abs(value), 1.0)
+        return math.copysign(travel ** self.stick_exponent * limit, value)
 
     @staticmethod
     def slew(current: float, target: float, max_delta: float) -> float:

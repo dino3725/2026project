@@ -1,0 +1,46 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Global Options:
+    Fixed Frame: map
+    Background Color: 88; 88; 88
+  Displays:
+    - Class: rviz_default_plugins/Map
+      Name: Lab map
+      Enabled: true
+      Topic: {Value: /waypoint_review/physical_map, Durability Policy: Transient Local}
+      Alpha: 1
+      Draw Behind: true
+    - Class: rviz_default_plugins/Map
+      Name: Virtual walls
+      Enabled: true
+      Topic: {Value: /waypoint_review/keepout, Durability Policy: Transient Local}
+      Color Scheme: costmap
+      Alpha: 0.5
+      Draw Behind: false
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Saved parking poses
+      Enabled: true
+      Topic: {Value: /waypoint_review/markers, Durability Policy: Transient Local}
+    - Class: rviz_default_plugins/TF
+      Name: Live robot when localized
+      Enabled: false
+      Show Names: true
+      Show Arrows: false
+      Marker Scale: 0.4
+      Frames:
+        All Enabled: false
+        base_link: {Value: true}
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Name: Parking
+      X: 2.3
+      Y: 1.3
+      Scale: 100
+Window Geometry:
+  Width: 1200
+  Height: 820

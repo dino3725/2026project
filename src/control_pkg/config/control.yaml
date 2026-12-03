@@ -4,6 +4,7 @@ control_node:
 
     # Logitech F710 in XInput mode: A=0, X=2, Y=3. B is unused.
     recognition_button_index: 0
+    release_button_index: 1  # B: release at CARGO, then return HOME (same as open palm)
     home_button_index: 2
     emergency_button_index: 3
 
@@ -26,7 +27,33 @@ control_node:
     # Initial low-speed Pick trial values. Calibrate XYZ on the real robot.
     pick_enabled: true
     pick_calibration_xyz_m: [0.02, 0.0, 0.0]  # 2 cm farther along base_link X
-    pregrasp_offset_xyz_m: [0.0, 0.0, 0.05]  # descend 5 cm
+    # Use measured object-specific targets in normal operation.
+    # Set to legacy to restore the former +2 cm base-X target.
+    grasp_target_mode: profile
+    grasp_support_frame: base_footprint
+    grasp_support_height_m: 0.08  # Robot and box stand on the same plane.
+    grasp_camera_frame: d435i_color_optical_frame
+    grasp_top_tolerance_m: 0.01  # Initial observed top-height window for AirPods.
+    # Measured width, front-to-back depth, height in metres.
+    grasp_profiles:
+      coke:
+        shape: cylinder
+        width_depth_height_m: [0.053, 0.053, 0.134]
+        grasp_height_ratio: 0.95  # 6.7 mm below the rim.
+      tissue:
+        shape: cylinder
+        width_depth_height_m: [0.049, 0.049, 0.096]
+        grasp_height_ratio: 0.8  # Nominal contact 19.2 mm below the top.
+        tool_target_z_offset_m: 0.03  # Raise the tool origin for the lower fingers.
+      vaseline:
+        shape: front_face  # Upright, front face toward the robot.
+        width_depth_height_m: [0.058, 0.034, 0.056]
+        grasp_height_ratio: 0.5
+      airpod:
+        shape: flat_top  # Lying flat, observation on the top face.
+        width_depth_height_m: [0.059, 0.045, 0.022]
+        grasp_height_ratio: 0.8  # 4.4 mm below the top.
+    pregrasp_offset_xyz_m: [0.0, 0.0, 0.05]  # above legacy pick point or profile object top
     retreat_offset_xyz_m: [0.0, 0.0, 0.15]   # maximum requested lift; partial paths are used
 
     move_group_name: arm
@@ -40,9 +67,17 @@ control_node:
     moveit_planning_time_sec: 3.0
     moveit_velocity_scale: 0.10
     moveit_acceleration_scale: 0.10
+    retreat_min_lift_m: 0.030  # minimum planned and feedback lift before CARGO
     retreat_cartesian_step_m: 0.005  # 5 mm spacing along the vertical lift
     retreat_joint_jump_rad: 0.35    # reject abrupt joint changes
     action_server_timeout_sec: 10.0
     action_result_timeout_sec: 20.0
+    # Diagnostic references only: deviation does not stop or warn in control_node.
+    arrival_joint_tolerance_deg: 1.0
+    home_arrival_joint_tolerances_deg: [1.0, 1.0, 2.0, 1.0]
+    # Fresh, finite post-action feedback is still required continuously.
+    arrival_timeout_sec: 2.0
+    arrival_stable_sec: 0.3
+    arrival_max_state_age_sec: 0.5
     # Includes a possible first-use CUDA backend warm-up in VisionNode2.
     vision_result_timeout_sec: 60.0

@@ -43,7 +43,7 @@ docs/PROJECT_CONTEXT.md  배경, 분석, 계획
 
 이 코드는 실제 로봇 팔과 바퀴를 움직입니다.
 
-1. **실제 로봇을 움직이는 명령은 실행하지 않습니다.** `ros2 launch`, `ros2 topic pub /voice/robot_command`, `/cmd_vel` 발행 등이 해당됩니다. 실물 시험은 사람이 합니다. 시험 절차를 제안하는 것은 괜찮습니다.
+1. **실제 로봇을 움직이는 명령은 실행하지 않습니다.** `ros2 launch`, `ros2 topic pub /voice/robot_command`, `/cmd_vel` 발행 등이 해당됩니다. 통합 브랜치에서 에이전트는 노드를 기동하거나 로봇 명령을 발행하지 않습니다. 실물 시험은 사람이 진행하고, 에이전트는 시험 순서와 결과 확인 방법을 안내합니다. 물체 배치와 카메라 사각지대는 현장에서 확인합니다.
 2. **비상정지 경로를 약화하지 않습니다.** Y 버튼과 음성 `stop`은 모든 액션 목표를 취소해야 합니다(`ControlNode._handle_emergency_stop`, `_cancel_active_goals`). 새 액션 목표(예: Nav2 `NavigateToPose`)는 반드시 `_send_goal`을 거쳐 `_active_goals`에 등록되게 하세요.
 3. **stop 처리는 결정적이어야 합니다.** 정지 키워드는 LLM보다 먼저 규칙으로 판정합니다. LLM 결과에만 의존하는 stop 경로를 만들지 마세요.
 4. **작업 취소 구조를 유지합니다.** `control_node`의 작업 스레드는 `operation_id`로 무효화됩니다. 긴 대기나 루프에는 `_ensure_active` / `_sleep_cancelable` / `_wait_future`를 사용하세요.
@@ -71,11 +71,12 @@ docs/PROJECT_CONTEXT.md  배경, 분석, 계획
 ## Git
 
 - 사용자와 합의한 장기 개발 브랜치를 사용합니다: 노트북 `dev/laptop`, Jetson `jetson/development`.
+  Jetson 기능은 별도 브랜치 없이 해당 개발 브랜치에 모읍니다.
   검증이 끝난 기능별로 로컬 커밋을 남깁니다. 노트북 작업의 push는 사용자가 당일 개발을
-  마치기로 했을 때 한꺼번에 진행합니다. 통합 시험에서 양쪽 변경을 검증한 뒤 `main`에 반영합니다.
+  마치기로 했을 때 한꺼번에 진행합니다. `integrate/final`에서 양쪽 변경을 실물로 검증한 뒤 `main`에 반영합니다.
   이번 학기 작업이 발표 평가에 쓰이므로, 커밋은 작은 단위로 의미 있게 남깁니다.
 - 노트북과 Jetson은 같은 원격 저장소를 씁니다. 한쪽에서 push한 뒤 다른 쪽에서 pull하고, 같은 파일을 양쪽에서 동시에 고치지 않습니다.
-- 녹음 WAV, `.venv`, `build/`, `install/`, `log/`, 모델 캐시는 커밋하지 않습니다(`.gitignore` 참고).
+- 녹음 파일, `speaker_profiles/`, `.venv`, `build/`, `install/`, `log/`, 모델 파일과 모델 캐시는 커밋하지 않습니다(`.gitignore` 참고).
 
 ## 소통
 

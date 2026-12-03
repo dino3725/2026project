@@ -6,6 +6,11 @@ from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+
+import yaml
+
+from vision_pkg.camera_mount_config import load_camera_mount
 
 
 def generate_launch_description():
@@ -13,11 +18,25 @@ def generate_launch_description():
     config_path = (
         get_package_share_directory('vision_pkg') + '/config/vision2.yaml'
     )
+    mount = load_camera_mount(
+        get_package_share_directory('vision_pkg') + '/config/camera_mount.yaml'
+    )
+
+    with open(config_path) as stream:
+        defaults = yaml.safe_load(stream)['vision_node2']['ros__parameters']
 
     model_path = LaunchConfiguration('model_path')
     publish_mount_tf = LaunchConfiguration('publish_camera_mount_tf')
 
     declared_arguments = [
+        DeclareLaunchArgument(
+            'airpod_top_plane_audit',
+            default_value=str(defaults.get('airpod_top_plane_audit', False)).lower()),
+        DeclareLaunchArgument(
+            'observation_output_directory',
+            default_value=defaults.get('observation_output_directory', '')),
+        DeclareLaunchArgument(
+            'localization_mode', default_value=defaults.get('localization_mode', 'candidate')),
         DeclareLaunchArgument(
             'model_path',
             default_value='',
@@ -28,12 +47,12 @@ def generate_launch_description():
             default_value='true',
             description='Publish end_effector_link to d435i_link static TF',
         ),
-        DeclareLaunchArgument('camera_mount_x', default_value='-0.065'),
-        DeclareLaunchArgument('camera_mount_y', default_value='0.0195'),
-        DeclareLaunchArgument('camera_mount_z', default_value='0.052'),
-        DeclareLaunchArgument('camera_mount_roll', default_value='0.0'),
-        DeclareLaunchArgument('camera_mount_pitch', default_value='0.0'),
-        DeclareLaunchArgument('camera_mount_yaw', default_value='0.0'),
+        DeclareLaunchArgument('camera_mount_x', default_value=mount['x']),
+        DeclareLaunchArgument('camera_mount_y', default_value=mount['y']),
+        DeclareLaunchArgument('camera_mount_z', default_value=mount['z']),
+        DeclareLaunchArgument('camera_mount_roll', default_value=mount['roll']),
+        DeclareLaunchArgument('camera_mount_pitch', default_value=mount['pitch']),
+        DeclareLaunchArgument('camera_mount_yaw', default_value=mount['yaw']),
         DeclareLaunchArgument(
             'camera_mount_parent_frame',
             default_value='end_effector_link',
@@ -49,7 +68,15 @@ def generate_launch_description():
         executable='vision_node2',
         name='vision_node2',
         output='screen',
-        parameters=[config_path, {'model_path': model_path}],
+        parameters=[config_path, {
+            'model_path': model_path,
+            'airpod_top_plane_audit': ParameterValue(
+                LaunchConfiguration('airpod_top_plane_audit'), value_type=bool),
+            'observation_output_directory': ParameterValue(
+                LaunchConfiguration('observation_output_directory'), value_type=str),
+            'localization_mode': ParameterValue(
+                LaunchConfiguration('localization_mode'), value_type=str),
+        }],
     )
 
     hand_gesture_node = Node(

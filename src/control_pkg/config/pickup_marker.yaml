@@ -1,0 +1,4 @@
+pickup_marker_view_pose_deg: [0.0, -26.0, -25.0, 115.0]
+coke_alignment_tolerance_m: 0.025
+coke_alignment_max_xy_m: 0.065
+coke_alignment_max_z_m: 0.04

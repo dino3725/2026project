@@ -11,7 +11,7 @@ def make_node(home_fails=False):
     """Replace robot actions with recorded calls."""
     events = []
     node = SimpleNamespace(
-        state=TaskState.PICKING,
+        state=TaskState.PICKING, _lock=threading.RLock(),
         home_pose=[0.0] * 4,
         _ensure_active=lambda operation_id: None,
         _cancel_active_goals=lambda: events.append('cancel'),
@@ -88,3 +88,42 @@ def test_x_can_retry_home_after_an_ordinary_error():
 
     assert ('state', TaskState.RETURN_HOME) in events
     assert ('start', node._home_recovery_sequence) in events
+
+
+def test_stop_during_x_recovery_invalidates_its_worker():
+    from unittest.mock import Mock
+
+    from control_pkg.control_node import OperationCancelled
+    import pytest
+
+    stop_entered = threading.Event()
+    node = SimpleNamespace(
+        state=TaskState.ERROR, _lock=threading.RLock(), _operation_id=7,
+        _stop_event=threading.Event(), _set_manual_drive=Mock(), _publish_zero_velocity=Mock(),
+        _cancel_active_goals=Mock(), _publish_arm_hold=Mock(), get_logger=Mock())
+    node._set_state = lambda state: setattr(node, 'state', state)
+    node._home_recovery_sequence = Mock()
+
+    def stop():
+        stop_entered.set()
+        ControlNode._handle_emergency_stop(node)
+
+    stopping = threading.Thread(target=stop)
+    operations = []
+
+    def start(worker):
+        stopping.start()
+        assert stop_entered.wait(1)
+        # The recovery worker must be registered before releasing state ownership.
+        assert node._lock._is_owned()
+        node._operation_id += 1
+        operations.append(node._operation_id)
+        node._stop_event.clear()
+
+    node._start_operation = start
+    ControlNode._handle_home_recovery(node)
+    stopping.join(1)
+    assert not stopping.is_alive()
+    assert node.state == TaskState.ERROR
+    with pytest.raises(OperationCancelled):
+        ControlNode._ensure_active(node, operations[0])
