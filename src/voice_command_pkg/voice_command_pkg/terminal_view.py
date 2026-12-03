@@ -35,7 +35,7 @@ class TerminalView:
         self.partial = {}
         self.rows = {
             '작업 안내': '대기 중', '로봇 상태': '확인 중', '음성 입력': '준비 중',
-            '최근 인식': '—', '최근 발행': '—', '알림': '—',
+            '화자 인증': '—', '최근 인식': '—', '최근 발행': '—', '알림': '—',
         }
         self.last_frame = None
 
@@ -83,6 +83,12 @@ class TerminalView:
             if isinstance(data, dict) and data.get('event') == 'published':
                 target = OBJECT_NAMES.get(data.get('target_class'), '')
                 self.rows['최근 발행'] = (str(data.get('action', '')) + ' ' + target).strip()
+        elif tag == 'SPEAKER READY':
+            self.rows['화자 인증'] = ('사용 중 (enforce)'
+                                  if 'mode=enforce' in value.split() else '관찰 모드 (shadow)')
+        elif tag == 'SPEAKER ERROR':
+            self.rows['화자 인증'] = '준비 실패'
+            self.rows['알림'] = value
         elif tag == 'STT':
             self.rows['최근 인식'] = value
         elif tag == 'VOICE START':
