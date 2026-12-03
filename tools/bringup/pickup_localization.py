@@ -195,10 +195,10 @@ class StagingUnavailable(Exception):
     """Nav2 exhausted its path recovery on the optional staging waypoint."""
 
 
-def a_entry_candidates(saved, near, far):
+def parking_entry_candidates(saved, near, far):
     """Return straight entries in the stopped base frame, in order of preference."""
     if not all(map(math.isfinite, saved)):
-        raise ValueError('Invalid registered A pose')
+        raise ValueError('Invalid registered pickup pose')
     options = []
     if near is not None and all(map(math.isfinite, near)):
         # Two repeatable sightings can still disagree once transformed to the map.

@@ -19,7 +19,7 @@ def test_dec03_a_entry_replay_on_static_mask(near, saved, expect_straight):
     import cv2
     import numpy as np
     import yaml
-    from pickup_localization import a_entry_candidates, clear_parking_entry, move_footprint
+    from pickup_localization import parking_entry_candidates, clear_parking_entry, move_footprint
     from pickup_marker import correction
 
     maps = Path(__file__).resolve().parents[2] / 'maps'
@@ -32,19 +32,19 @@ def test_dec03_a_entry_replay_on_static_mask(near, saved, expect_straight):
     def clear(target):
         return clear_parking_entry(grid, meta['resolution'], meta['origin'][:2], corners, axle, target)
     assert not clear(near)
-    options = a_entry_candidates(saved, near, near)
+    options = parking_entry_candidates(saved, near, near)
     assert any(clear(pose) for _, pose in options) == expect_straight
 
 
 def test_a_entry_uses_marker_lateral_only_with_agreeing_views():
-    from pickup_localization import a_entry_candidates
+    from pickup_localization import parking_entry_candidates
 
     saved = (.30, 0., 0.)
     near = (.36, .065, -.014)
-    assert a_entry_candidates(saved, near, near)[0] == ('marker', near)
-    assert a_entry_candidates(saved, near, (.31, -.02, 0.)) == [
+    assert parking_entry_candidates(saved, near, near)[0] == ('marker', near)
+    assert parking_entry_candidates(saved, near, (.31, -.02, 0.)) == [
         ('registered line, marker range', (.36, 0., 0.)), ('registered', saved)]
-    assert a_entry_candidates(saved, None, None) == [('registered', saved)]
+    assert parking_entry_candidates(saved, None, None) == [('registered', saved)]
 
 
 def reports():
