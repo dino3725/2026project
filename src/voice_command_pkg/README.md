@@ -14,13 +14,17 @@ ROS2 `/voice/robot_command` topic으로 발행하는 서비스 로봇 명령 파
 ## 실험 중 터미널 화면
 
 노트북 터미널에서 다음 명령으로 실행하면 작업 안내, 로봇 상태, 음성 입력,
-최근 인식, 최근 발행, 알림이 같은 줄에서 갱신됩니다.
+화자 인증, 최근 인식, 최근 발행, 알림이 같은 줄에서 갱신됩니다.
 
 ```bash
 cd ~/2026project
 source ./voice_env.sh
 ROS_DOMAIN_ID=37 ros2 launch voice_command_pkg voice_command.launch.py
 ```
+
+기본 launch는 `voice_command.yaml` 다음에 `speaker_development.yaml`을 적용합니다.
+등록한 ECAPA 프로필을 로드하면 화자 인증 줄에 **사용 중 (enforce)**가 표시됩니다.
+가져오기 요청에는 등록 사용자 확인이 필요하며, 정지는 누구나 요청할 수 있습니다.
 
 콜라 요청을 수락한 뒤 탐색, 운반, 전달 동작, 대기 복귀를 관찰하면 작업 안내가
 “콜라 가져올게요.” → “콜라를 찾고 있어요.” → “콜라를 집었어요.” →
@@ -437,7 +441,7 @@ ros2 launch voice_command_pkg voice_command.launch.py
 
 - 발행 없이 확인만:
   `ros2 run voice_command_pkg voice_command_node --ros-args -p publish_commands:=false`
-- 다른 실험값: YAML을 복사해 고친 뒤 `config_file:=/path/to/my.yaml`
+- 다른 실험값: `config_file:=/path/to/my.yaml`을 지정하면 해당 파일만 사용합니다. 인증이 필요한 실험은 파일에 화자 설정도 포함하세요.
 - VAD만 확인: `ros2 run voice_command_pkg vad_monitor` (발화 시작·끝만 표시)
 - 녹음 저장은 기본으로 꺼져 있습니다. 평가용으로 켜려면 실행 인자에
   `-p save_recordings:=true`를 추가합니다. 기본 저장 위치는 `~/2026project/recordings/`이며

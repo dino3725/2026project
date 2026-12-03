@@ -31,3 +31,12 @@ def test_fixed_rows_keep_task_and_publication_while_background_speech_arrives():
     assert '알림    지금 작업 중이에요.' in screen
     feed(view, '[FEEDBACK] event=robot_error 로봇 상태를 확인하고 복구해 주세요.')
     assert view.rows['작업 안내'] == '로봇 상태를 확인하고 복구해 주세요.'
+
+
+def test_speaker_readiness_stays_visible_while_listening():
+    view = TerminalView(StringIO())
+    feed(view, '[SPEAKER READY] mode=enforce calibrated=False development_override=True')
+    feed(view, '[LISTENING] 말씀해주세요.')
+    assert view.rows['화자 인증'] == '사용 중 (enforce)'
+    feed(view, '[SPEAKER ERROR] fetch verification unavailable')
+    assert view.rows['화자 인증'] == '준비 실패'

@@ -123,7 +123,7 @@ flowchart LR
 
 ### 발표 시연과 재현 자료
 
-- **실물 시연과 고정 화면** — 시연 전 Jetson의 작업 상태가 `IDLE`인지 확인합니다. 노트북 터미널에서 `source ./voice_env.sh` 후 `ROS_DOMAIN_ID=37 ros2 launch voice_command_pkg voice_command.launch.py`를 실행하면 고정 화면이 열립니다. 기본 설정에서 화자 인증과 오디오 정지 감지는 모두 꺼져 있습니다. 화자 인증을 시연할 때는 등록 프로필과 개발용 인증 설정을 사용합니다. [노트북 실행 안내](src/voice_command_pkg/README.md) · [화자 인증 설정](src/voice_command_pkg/config/speaker_development.yaml)
+- **실물 시연과 고정 화면** — 시연 전 Jetson의 작업 상태가 `IDLE`인지 확인합니다. 노트북 터미널에서 `source ./voice_env.sh` 후 `ROS_DOMAIN_ID=37 ros2 launch voice_command_pkg voice_command.launch.py`를 실행하면 고정 화면이 열립니다. 기본 launch는 등록 프로필을 사용하는 화자 인증을 켭니다. 화면의 화자 인증 줄에 **사용 중 (enforce)**가 표시되면 등록 사용자만 가져오기를 요청할 수 있습니다. 전사문 정지 명령은 누구나 사용할 수 있고, 실험용 오디오 정지 감지는 기본적으로 꺼져 있습니다. [노트북 실행 안내](src/voice_command_pkg/README.md) · [화자 인증 설정](src/voice_command_pkg/config/speaker_development.yaml)
 - **정지 감지 발표 자료** — 구성도, 위 실험 결과 표, 로컬 재생의 발화당 1회 처리 로그를 준비합니다. 이미 측정된 Jetson 결과를 보여줄 때는 기존 전사문 정지 경로임을 표시합니다.
 - **노트북에서 현장 확인** — 준비된 음성 환경에서 진단 설정으로 실행하면 ROS 명령 발행 없이 정지 감지 로그를 확인할 수 있습니다. 실행 순서와 정상 판정은 [진단 실행 명령](tools/voice_eval/results/2026-11-18_continuous_diagnostic.md#로봇에서-확인할-항목)에 있습니다.
 - **저장된 음성으로 재현** — 당시 노트북의 WAV·모델·화자 프로필이 있으면 [로컬 재생 명령](tools/voice_eval/results/2026-11-18_active_stop_replay.md#재현-명령)을 실행합니다. 재생에는 약 2분 이상 걸리므로 발표에는 검증 결과 표나 미리 준비한 로그 화면이 적합합니다. 원본 음성과 화자 프로필은 로컬에 보관하며 GitHub에는 코드와 결과 보고서를 제공합니다.
