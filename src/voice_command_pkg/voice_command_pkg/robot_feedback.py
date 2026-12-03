@@ -21,12 +21,23 @@ DEFAULT_MESSAGES = {
     'robot_expired': '요청 유효시간이 지났어요. 다시 말씀해 주세요.',
     'robot_accepted': '{object} 가져올게요.',
     'robot_rejected': '로봇이 요청을 거절했어요. 상태를 확인해 주세요.',
+    'robot_searching': '{object}를 찾고 있어요.',
+    'robot_placing': '{object}를 건넬게요.',
+    'robot_ready_again': '다음 요청을 받을 준비가 됐어요.',
     'robot_carrying': '{object}를 집었어요.',
     'robot_stop_sent': '정지 명령을 보냈어요.',
     'robot_stop_accepted': '로봇이 정지 요청을 수락했어요.',
     'robot_send_error': '명령 전달 여부를 확인하지 못했어요. 로봇 상태를 확인해 주세요.',
     'robot_unknown_command': '할 수 없는 명령이에요.',
     'robot_dry_run': '시험 모드: 명령을 발행하지 않았어요.',
+}
+
+
+# Ordered milestones for the currently accepted fetch.
+TASK_STAGES = {
+    'VISION_SEARCH': (1, 'robot_searching'),
+    'DRIVE_TO_PLACE': (2, 'robot_carrying'),
+    'PLACING': (3, 'robot_placing'),
 }
 
 
@@ -45,7 +56,11 @@ def validate_templates(messages):
 def render_feedback(messages, event):
     """Render an event without inferring physical completion from publication."""
     key, target = event
-    return messages[key].format(object=OBJECT_NAMES.get(target, '물체'))
+    name = OBJECT_NAMES.get(target, '물체')
+    text = messages[key].format(object=name)
+    if (ord(name[-1]) - ord('가')) % 28:
+        text = text.replace(name + '를', name + '을')
+    return text
 
 
 @dataclass
@@ -75,7 +90,7 @@ class RobotFeedback:
         self.idle_since = float('inf')
         self.pending = None
         self.active_target = ''
-        self.carrying_announced = False
+        self.task_stage = 0
 
     def observe_state(self, state, now):
         """Apply a state transition; a busy-to-IDLE cycle retires pending work."""
@@ -87,15 +102,19 @@ class RobotFeedback:
             if self.pending is not None and self.state is not None:
                 self.pending.saw_busy = True
         elif old_state != 'IDLE':
+            if self.active_target and self.task_stage == TASK_STAGES['PLACING'][0]:
+                events.append(('robot_ready_again', ''))
             self.idle_since = now
             if self.pending is not None and self.pending.saw_busy:
                 self.pending = None
             self.active_target = ''
-            self.carrying_announced = False
+            self.task_stage = 0
         if self.state == 'ERROR' and old_state != 'ERROR':
+            self.active_target = ''
+            self.task_stage = 0
             if self.pending is None or self.pending.action != 'stop':
                 events.append(('robot_error', ''))
-        events.extend(self._carrying_event())
+        events.extend(self._task_event())
         return events
 
     def fetch_drop_reason(self, utterance_start):
@@ -120,7 +139,7 @@ class RobotFeedback:
             action, target, now, saw_busy=self.state not in (None, 'IDLE')
         )
         self.active_target = ''
-        self.carrying_announced = False
+        self.task_stage = 0
 
     def mark_send_uncertain(self):
         """Do not retry a publication whose delivery is uncertain."""
@@ -158,13 +177,11 @@ class RobotFeedback:
             # A delayed acknowledgement must not promise a task already failing/ending.
             return []
         self.active_target = target
-        return [('robot_accepted', target)] + self._carrying_event()
+        return [('robot_accepted', target)] + self._task_event()
 
-    def _carrying_event(self):
-        if (
-            self.state == 'DRIVE_TO_PLACE' and self.active_target
-            and not self.carrying_announced
-        ):
-            self.carrying_announced = True
-            return [('robot_carrying', self.active_target)]
+    def _task_event(self):
+        stage = TASK_STAGES.get(self.state)
+        if self.active_target and stage and stage[0] > self.task_stage:
+            self.task_stage, key = stage
+            return [(key, self.active_target)]
         return []

@@ -172,3 +172,34 @@ def test_templates_render_and_bad_placeholders_are_rejected():
         messages = {**DEFAULT_MESSAGES, 'robot_accepted': template}
         with pytest.raises(ValueError):
             validate_templates(messages)
+
+
+def test_accepted_fetch_milestones_through_unmapped_return_state():
+    robot = idle_robot()
+    robot.mark_sent('fetch', 'coke', 11)
+    assert robot.observe_state('VISION_SEARCH', 12) == []
+    events = robot.observe_status('fetch', 'coke', True, 13)
+    for state in ('VISION_SEARCH', 'PICKING', 'DRIVE_TO_PLACE', 'PLACING', 'PLACING',
+                  'RETURN_HOME', 'UNKNOWN_NAV_STATE', 'IDLE', 'IDLE'):
+        events.extend(robot.observe_state(state, 14))
+    assert [render_feedback(DEFAULT_MESSAGES, event) for event in events] == [
+        '콜라 가져올게요.', '콜라를 찾고 있어요.', '콜라를 집었어요.',
+        '콜라를 건넬게요.', '다음 요청을 받을 준비가 됐어요.',
+    ]
+    assert render_feedback(DEFAULT_MESSAGES, ('robot_searching', 'vaseline')) == '바세린을 찾고 있어요.'
+
+
+@pytest.mark.parametrize('interrupt', ['ERROR', 'stop', 'disconnect'])
+def test_interrupted_handoff_never_announces_normal_return(interrupt):
+    robot = idle_robot()
+    robot.mark_sent('fetch', 'tissue', 11)
+    robot.observe_status('fetch', 'tissue', True, 12)
+    robot.observe_state('PLACING', 13)
+    if interrupt == 'stop':
+        robot.mark_sent('stop', '', 14)
+    elif interrupt == 'disconnect':
+        robot.reset()
+    else:
+        robot.observe_state('ERROR', 14)
+    assert robot.observe_state('RETURN_HOME', 15) == []
+    assert robot.observe_state('IDLE', 16) == []
