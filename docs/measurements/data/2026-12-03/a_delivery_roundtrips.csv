@@ -1,0 +1,3 @@
+session,marker_id,to_pickup_and_park_s,recognition_through_cargo_s,cargo_to_delivery_stop_s,handoff_through_home_s,drive_to_waiting_s,total_s,marker_odom_goal_error_cm,lift_joint_feedback_cm,cargo_reverse_odom_cm,delivery_map_error_cm,waiting_map_error_cm
+20261203_164809_463993,23,134.970,26.841,46.368,19.764,35.148,263.091,0.62,12.00,12.40,6.42,7.59
+20261203_165624_905402,23,124.268,22.729,52.449,7.704,87.397,294.548,0.67,11.70,12.20,6.00,3.32
