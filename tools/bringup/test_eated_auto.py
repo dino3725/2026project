@@ -365,6 +365,8 @@ def test_a_marker_trial_can_start_at_waiting(monkeypatch):
 
 
 def test_a_delivery_roundtrip_includes_delivery_and_regular_recognition(tmp_path, monkeypatch):
+    import xml.etree.ElementTree as ET
+
     nav_map = auto.WORKSPACE / 'maps/lab_remap_01.yaml'
     sites = yaml.safe_load(nav_map.with_name('lab_remap_01_waypoints.yaml').read_text())['waypoints']
     estimator = Mock(side_effect=AssertionError('unexpected startup lidar fit'))
@@ -386,6 +388,20 @@ def test_a_delivery_roundtrip_includes_delivery_and_regular_recognition(tmp_path
         rpp = nav['controller_server']['ros__parameters'][name]
         assert rpp['use_collision_detection'] and rpp['max_allowed_time_to_collision_up_to_carrot'] == 0.
     assert 'eated_local_keepout' not in nav['global_costmap']['global_costmap']['ros__parameters']
+    controller = nav['controller_server']['ros__parameters']
+    approach = controller['PickupApproach']
+    assert .06 < approach['desired_linear_vel'] <= auto.AUTO_LINEAR_LIMIT_M_S
+    assert approach['min_approach_linear_velocity'] < approach['desired_linear_vel']
+    assert controller['pickup_position']['yaw_goal_tolerance'] == .08
+    tree = ET.parse(auto.WORKSPACE / 'src/eated_navigation/config/waiting_return.xml')
+    follow = tree.find('.//FollowPath')
+    checker = follow.attrib['goal_checker_id']
+    assert follow.attrib['controller_id'] == 'ObservationTransit' and checker in controller['goal_checker_plugins']
+    assert controller[checker] == {'plugin': 'nav2_controller::PositionGoalChecker', 'xy_goal_tolerance': .10}
+    planner = nav['planner_server']['ros__parameters']
+    waiting_planner = tree.find('.//ComputePathToPose').attrib['planner_id']
+    assert waiting_planner in planner['planner_plugins']
+    assert planner[waiting_planner]['use_final_approach_orientation'] and planner[waiting_planner]['tolerance'] == 0.
 
 
 def test_a_waiting_transit_uses_turn_then_follow_and_checks_goal_yaw(tmp_path, monkeypatch):

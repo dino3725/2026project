@@ -401,6 +401,16 @@ def prepare_pickup(directory, auto_delivery=False, navigation_map=PICKUP_MAP,
         for name in ('ObservationTransit', 'PickupApproach'):
             # Humble RPP checks the current footprint before its forward projection loop.
             controller[name]['max_allowed_time_to_collision_up_to_carrot'] = 0.0
+        controller['PickupApproach'].update(
+            desired_linear_vel=.14, regulated_linear_scaling_min_speed=.07,
+            min_approach_linear_velocity=.04, rotate_to_heading_angular_vel=AUTO_ANGULAR_LIMIT_RAD_S)
+        # Return to the taught XY with the arrival bearing of the path.
+        planner['planner_plugins'].append('WaitingPlanner')
+        planner['WaitingPlanner'] = dict(planner['GridBased'], tolerance=0., use_final_approach_orientation=True)
+        controller['goal_checker_plugins'].append('waiting_position')
+        controller['waiting_position'] = {
+            'plugin': 'nav2_controller::PositionGoalChecker', 'xy_goal_tolerance': .10,
+        }
     (directory / 'pickup_nav2.yaml').write_text(yaml.safe_dump(nav))
     parameters = {f'{name}_xy_yaw': pose for name, pose in poses.items()}
     if precision_b or roundtrip_pickup_b or observe_boxes:
