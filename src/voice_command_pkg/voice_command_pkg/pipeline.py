@@ -344,9 +344,11 @@ class VoiceCommandPipeline:
         publish: PublishFn | None = None,
         log: LogFn = print,
         stop_event: threading.Event | None = None,
+        publish_utterance: Callable[[dict[str, str], str, float], bool] | None = None,
     ) -> None:
         self.config = config
         self.publish = publish
+        self.publish_utterance = publish_utterance
         self.log = log
         self.stop_event = stop_event or threading.Event()
         self.recordings_dir = Path(config.recordings_dir).expanduser().resolve()
@@ -381,8 +383,12 @@ class VoiceCommandPipeline:
         )
 
         published = False
-        if self.publish is not None:
+        if self.publish_utterance is not None:
+            started = capture['voice_end_wall'] - capture['capture_wall_seconds']
+            published = self.publish_utterance(command, text, started)
+        elif self.publish is not None:
             published = self.publish(command, text)
+        if self.publish_utterance is not None or self.publish is not None:
             self.log('[ROS] ' + ('published' if published else 'skipped'))
 
         voice_end_to_command = command_done - float(capture['voice_end_wall'])

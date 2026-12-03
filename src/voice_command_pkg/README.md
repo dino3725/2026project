@@ -301,3 +301,21 @@ Laptop microphone
 다음 단계에서는 실제 로봇을 저위험 상태에 두고 음성 stop이 Jetson의 action 취소,
 `cmd_vel = 0`, 매니퓰레이터 hold 및 `ERROR` 상태 전환까지 이어지는지 검증해야
 합니다. 음성 stop만을 유일한 비상정지 수단으로 사용해서는 안 됩니다.
+
+### Whisper·LLM 처리 중에도 음성으로 정지
+
+노트북에서 가상환경의 requirements를 설치하고 한국어 Vosk 모델을 한 번 준비한다.
+
+```bash
+cd ~/2026project
+.venv/bin/python -m pip install -r src/voice_command_pkg/requirements.txt
+mkdir -p ~/.cache/eated
+curl --fail --location https://alphacephei.com/vosk/models/vosk-model-small-ko-0.22.zip -o /tmp/eated-stop-ko.zip
+unzip -n /tmp/eated-stop-ko.zip -d ~/.cache/eated
+```
+
+음성 노드 시작 시 `독립 음성 정지 감지 준비 완료`를 확인한다. 같은 기본 마이크의 별도
+스트림에서 한국어 부분 전사와 최종 전사의 정지 키워드를 검사한다. 모델 경로는
+`stop_model_dir`로 바꿀 수 있다. 모델이나 마이크를 열 수 없으면 로그에 표시되며
+기존 Whisper 전사 후 정지 판정은 계속 동작한다. 발행을 끈 상태에서 먼저 실제
+발화 검출을 확인할 수 있다.

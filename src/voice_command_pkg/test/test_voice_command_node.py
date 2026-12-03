@@ -65,3 +65,17 @@ def test_dry_run_never_publishes():
     node, published, _ = make_node(publish_enabled=False)
     assert publish(node, {'action': 'stop', 'object': ''}) is False
     assert published == []
+
+
+def test_stop_preempts_inflight_fetch_and_allows_later_speech(monkeypatch):
+    import threading
+    from unittest.mock import Mock
+
+    node = SimpleNamespace(publish_lock=threading.Lock(), stop_event=threading.Event(),
+                           last_stop=0., publish_command=Mock(return_value=True))
+    monkeypatch.setattr('voice_command_pkg.voice_command_node.time.perf_counter', lambda: 10.)
+    publish = VoiceCommandNode._publish_current
+    assert publish(node, {'action': 'stop', 'object': ''}, '정지')
+    fetch = {'action': 'fetch', 'object': 'coke'}
+    assert not publish(node, fetch, '콜라 가져와', 9.)
+    assert publish(node, fetch, '콜라 가져와', 11.)

@@ -5,6 +5,7 @@ voice_command_node:
   ros__parameters:
     # false = run the full pipeline but never publish (dry run).
     publish_commands: true
+    stop_model_dir: "~/.cache/eated/vosk-model-small-ko-0.22"
     # WAV of each utterance is kept for evaluation data. Never commit it.
     recordings_dir: "~/2026project/recordings"
 

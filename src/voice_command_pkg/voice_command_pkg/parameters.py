@@ -14,6 +14,7 @@ from voice_command_pkg.pipeline import PipelineConfig
 # must list the same keys; test_parameters.py checks both.
 DEFAULT_PARAMETERS: dict[str, Any] = {
     'publish_commands': True,
+    'stop_model_dir': '~/.cache/eated/vosk-model-small-ko-0.22',
     'recordings_dir': '~/2026project/recordings',
     'whisper.model': 'small',
     'whisper.device': 'cpu',
