@@ -150,7 +150,7 @@ def test_uncertain_send_remains_blocked():
     assert robot.fetch_drop_reason(12) == 'robot_response_timeout'
 
 
-@pytest.mark.parametrize('state', ['ERROR', 'RETURN_HOME'])
+@pytest.mark.parametrize('state', ['ERROR', 'RETURN_HOME', 'DRIVE_TO_WAITING'])
 def test_delayed_acceptance_does_not_promise_work_after_failure_or_return(state):
     robot = idle_robot()
     robot.mark_sent('fetch', 'coke', 11)
@@ -203,3 +203,30 @@ def test_interrupted_handoff_never_announces_normal_return(interrupt):
         robot.observe_state('ERROR', 14)
     assert robot.observe_state('RETURN_HOME', 15) == []
     assert robot.observe_state('IDLE', 16) == []
+
+
+@pytest.mark.parametrize('carrying_states', [
+    ('DRIVE_TO_PLACE', 'DRIVE_TO_DELIVERY'),
+    ('DRIVE_TO_PLACE', 'DRIVE_TO_DELIVERY', 'DRIVE_TO_PLACE', 'DRIVE_TO_DELIVERY'),
+    ('DRIVE_TO_DELIVERY',),
+])
+def test_jetson_round_trip_reports_each_milestone_once(carrying_states):
+    robot = idle_robot()
+    robot.mark_sent('fetch', 'coke', 11)
+    events = robot.observe_status('fetch', 'coke', True, 12)
+    route = (
+        'OBSERVE_BOX', 'DRIVE_TO_PICKUP', 'ALIGN_PICKUP', 'MOVE_TO_RECOGNITION',
+        'VISION_SEARCH', 'PICKING', 'MOVE_TO_CARGO', *carrying_states,
+        'PLACING', 'RETURN_HOME', 'DRIVE_TO_WAITING',
+    )
+    for now, state in enumerate(route, start=13):
+        events.extend(robot.observe_state(state, now))
+        assert robot.state == state
+        assert robot.fetch_drop_reason(now + 0.1) == 'robot_busy'
+    assert events == [
+        ('robot_accepted', 'coke'), ('robot_searching', 'coke'),
+        ('robot_carrying', 'coke'), ('robot_placing', 'coke'),
+    ]
+    assert robot.observe_state('IDLE', 30) == [('robot_ready_again', '')]
+    assert robot.observe_state('IDLE', 31) == []
+    assert robot.fetch_drop_reason(32) == ''

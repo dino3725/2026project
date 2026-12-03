@@ -10,7 +10,9 @@ pytest.importorskip('rclpy')
 pytest.importorskip('eated_interfaces')
 
 from voice_command_pkg.voice_command_node import VoiceCommandNode  # noqa: E402
-from voice_command_pkg.robot_feedback import DEFAULT_MESSAGES, RobotFeedback  # noqa: E402
+from voice_command_pkg.robot_feedback import (  # noqa: E402
+    DEFAULT_MESSAGES, ROBOT_STATES, RobotFeedback,
+)
 
 
 class FakeStamp:
@@ -103,7 +105,7 @@ def test_shutdown_during_message_preparation_blocks_publish():
     assert published == []
 
 
-@pytest.mark.parametrize('state', [None, 'PICKING', 'RETURN_HOME', 'ERROR'])
+@pytest.mark.parametrize('state', [None, *sorted(ROBOT_STATES - {'IDLE'})])
 def test_fetch_blocked_but_stop_published_in_unavailable_states(state):
     node, published, logs = make_node()
     node.feedback.observe_state(state, time.perf_counter())

@@ -6,8 +6,9 @@ from string import Formatter
 
 
 ROBOT_STATES = frozenset({
-    'IDLE', 'MOVE_TO_RECOGNITION', 'VISION_SEARCH', 'PICKING', 'MOVE_TO_CARGO',
-    'DRIVE_TO_PLACE', 'PLACING', 'RETURN_HOME', 'ERROR',
+    'IDLE', 'MANUAL_TO_PICKUP', 'OBSERVE_BOX', 'DRIVE_TO_PICKUP', 'ALIGN_PICKUP',
+    'MOVE_TO_RECOGNITION', 'VISION_SEARCH', 'PICKING', 'MOVE_TO_CARGO',
+    'DRIVE_TO_DELIVERY', 'DRIVE_TO_WAITING', 'DRIVE_TO_PLACE', 'PLACING', 'RETURN_HOME', 'ERROR',
 })
 OBJECT_NAMES = {'coke': '콜라', 'tissue': '휴지', 'vaseline': '바세린', 'airpod': '에어팟'}
 DEFAULT_MESSAGES = {
@@ -37,6 +38,7 @@ DEFAULT_MESSAGES = {
 TASK_STAGES = {
     'VISION_SEARCH': (1, 'robot_searching'),
     'DRIVE_TO_PLACE': (2, 'robot_carrying'),
+    'DRIVE_TO_DELIVERY': (2, 'robot_carrying'),
     'PLACING': (3, 'robot_placing'),
 }
 
@@ -173,7 +175,7 @@ class RobotFeedback:
         request.accepted = True
         if action == 'stop':
             return [('robot_stop_accepted', '')]
-        if self.state in ('ERROR', 'RETURN_HOME'):
+        if self.state in ('ERROR', 'RETURN_HOME', 'DRIVE_TO_WAITING'):
             # A delayed acknowledgement must not promise a task already failing/ending.
             return []
         self.active_target = target
