@@ -10,7 +10,7 @@ from rcl_interfaces.srv import SetParameters
 from rclpy.parameter import Parameter
 
 from marker_parking_trial import relative_pose
-from pickup_localization import StagingUnavailable, a_entry_candidates, clear_parking_entry
+from pickup_localization import StagingUnavailable, parking_entry_candidates, clear_parking_entry
 from pickup_marker import MarkerObserver, MarkerUnavailable, compose, correction, wrap
 
 
@@ -200,22 +200,23 @@ def drive_marker_entry(node, op, marker_id, target, heading, interrupted, *, rer
         raise RuntimeError('Stopped outside the marker goal tolerance')
 
 
-def approach_registered_a(node, op, interrupted):
-    """Use the taught aisle and choose a reachable entry before turning the wheels."""
+def approach_registered_box(node, op, interrupted, marker_id):
+    """Approach the selected waypoint using its own marker's parking reference."""
+    label, reference = {23: ('A', A_MARKER_REFERENCE), 24: ('B', B_MARKER_REFERENCE)}[marker_id]
     site = node.pickup
     stage = compose(site, (-.30, 0., 0.))
 
     def finish_with_nav2():
-        node.get_logger().info('Replanning to registered A from current pose with Nav2')
+        node.get_logger().info(f'Replanning to registered {label} from current pose with Nav2')
         return node._drive_to_waypoint(
-            op, node._check_parked_drive(op), site, carrying=False, waypoint_label='A final approach',
+            op, node._check_parked_drive(op), site, carrying=False, waypoint_label=f'{label} final approach',
             behavior_tree=node.pickup_approach_tree)
 
     far_odom = None
     try:
-        sighting = correction(observe(node, op, 23, retry=False), A_MARKER_REFERENCE)
+        sighting = correction(observe(node, op, marker_id, retry=False), reference)
     except MarkerUnavailable as exc:
-        node.get_logger().info(f'Using A registration after box identification: {exc}')
+        node.get_logger().info(f'Using {label} registration after box identification: {exc}')
     else:
         projected = compose(node._check_parked_drive(op), sighting)
         if math.dist(projected[:2], site[:2]) <= .22 and abs(wrap(projected[2] - site[2])) <= .35:
@@ -223,31 +224,31 @@ def approach_registered_a(node, op, interrupted):
     try:
         arrived = node._drive_to_waypoint(
             op, node._check_parked_drive(op), stage, carrying=False, optional_staging=True,
-            waypoint_label='A staging', behavior_tree=node.pickup_approach_tree)
+            waypoint_label=f'{label} staging', behavior_tree=node.pickup_approach_tree)
     except StagingUnavailable:
         return finish_with_nav2()
     if not arrived:
         return False
-    # The map waypoint includes the final bearing, so the camera already faces A.
+    # The staging waypoint faces the selected box.
     near = None
     try:
-        near = correction(observe(node, op, 23, retry=False), A_MARKER_REFERENCE)
+        near = correction(observe(node, op, marker_id, retry=False), reference)
     except MarkerUnavailable as exc:
-        node.get_logger().info(f'A staging: using registered pose after {exc}')
+        node.get_logger().info(f'{label} staging: using registered pose after {exc}')
     prior = node._check_parked_drive(op)
     saved = relative_pose(prior, site)
     start = node._parking_odom()
     far = relative_pose(start, far_odom) if far_odom is not None else None
-    candidates = a_entry_candidates(saved, near, far)
+    candidates = parking_entry_candidates(saved, near, far)
     if node.supervised_a_roundtrip:
         if candidates and candidates[0][0] != 'registered':
             name, target = candidates[0]
             goal = compose(prior, target)
-            node.get_logger().info(f'A entry: {name}, map goal={goal}')
+            node.get_logger().info(f'{label} entry: {name}, map goal={goal}')
             try:
                 return node._drive_to_waypoint(
                     op, prior, goal, carrying=False, optional_staging=True,
-                    waypoint_label='A marker parking', behavior_tree=node.pickup_approach_tree)
+                    waypoint_label=f'{label} marker parking', behavior_tree=node.pickup_approach_tree)
             except StagingUnavailable:
                 return finish_with_nav2()
         return finish_with_nav2()
@@ -258,12 +259,12 @@ def approach_registered_a(node, op, interrupted):
             if not clear_parking_entry(grid, resolution, origin, corners, start, target):
                 continue
             heading = math.atan2(target[1], target[0])
-            node.get_logger().info(f'A entry: {name}, target={target}, marker={near}')
+            node.get_logger().info(f'{label} entry: {name}, target={target}, marker={near}')
             try:
-                drive_marker_entry(node, op, 23, target, heading, interrupted, reroute=True)
+                drive_marker_entry(node, op, marker_id, target, heading, interrupted, reroute=True)
                 return True
             except interrupted as exc:
-                node.get_logger().info(f'A straight entry interrupted: {exc}')
+                node.get_logger().info(f'{label} straight entry interrupted: {exc}')
                 break
     return finish_with_nav2()
 
@@ -359,25 +360,29 @@ def run_comparison(node, op, interrupted):
         return
     if not node.start_at_observation:
         transit_tree = (str(Path(node.tree).with_name('observation_transit.xml'))
-                        if node.marker_pick_site == 'a' else None)
+                        if node.supervised_a_roundtrip or node.marker_pick_site == 'a' else None)
         origin = None if node.supervised_a_roundtrip else node.waiting
         if not node._drive_to_waypoint(op, origin, node.observation, carrying=False,
                                        waypoint_label='observation', behavior_tree=transit_tree):
             return
     node._check_parked_drive(op)
-    expected = 23 if node.marker_pick_site == 'a' else 24
-    while True:
-        marker_id = node._observe_box_at_stop(op)
-        if marker_id == expected or not getattr(node, 'voice_roundtrip', False):
-            break
-        node.get_logger().warn(f'Waiting for {node.current_target_class} at A; observed ID {marker_id}')
-        node._sleep_cancelable(1., op)
-    if marker_id != expected:
-        node.get_logger().warn(f'Pickup paused: coke at marker {marker_id}, requested {expected}')
-        node._finish_task(op)
-        return
-    if marker_id == 23 and getattr(node, 'voice_roundtrip', False):
-        if approach_registered_a(node, op, interrupted):
+    marker_id = node._observe_box_at_stop(op)
+    if node.supervised_a_roundtrip:
+        with node._lock:
+            node._ensure_active(op)
+            node._select_box(marker_id)
+    else:
+        expected = 23 if node.marker_pick_site == 'a' else 24
+        while marker_id != expected and getattr(node, 'voice_roundtrip', False):
+            node.get_logger().warn(f'Waiting for coke at {node.marker_pick_site.upper()}; observed ID {marker_id}')
+            node._sleep_cancelable(1., op)
+            marker_id = node._observe_box_at_stop(op)
+        if marker_id != expected:
+            node.get_logger().warn(f'Pickup paused: coke at marker {marker_id}, requested {expected}')
+            node._finish_task(op)
+            return
+    if getattr(node, 'voice_roundtrip', False) and (node.supervised_a_roundtrip or marker_id == 23):
+        if approach_registered_box(node, op, interrupted, marker_id):
             observe_at_pickup(node, op)
         return
     x, y, yaw = node.pickup

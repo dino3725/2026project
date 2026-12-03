@@ -207,8 +207,8 @@ def prepare_pickup(directory, auto_delivery=False, navigation_map=PICKUP_MAP,
     if b_marker_pick and waypoints.get('pickup_' + marker_pick_site, {}).get('marker_id') != (
             23 if marker_pick_site == 'a' else 24):
         raise ValueError('Incorrect marker ID for pickup site')
-    if observe_boxes:
-        if not auto_delivery or not align_marker:
+    if observe_boxes or supervised_a_roundtrip:
+        if observe_boxes and (not auto_delivery or not align_marker):
             raise ValueError('Observation requires auto delivery and marker alignment')
         for name, expected in (('pickup_a', 23), ('pickup_b', 24)):
             if waypoints.get(name, {}).get('marker_id') != expected:
@@ -951,7 +951,7 @@ def main():
     mode.add_argument('--a-backup-trial', action='store_true',
                       help='확인 위치 → A 콜라 파지 → 12cm 후진 후 CARGO 정지, B로 현장 인계')
     mode.add_argument('--a-delivery-roundtrip', action='store_true',
-                      help='대기 → 확인 → A 마커 정차·인식 자세 파지 → 전달 → 인계 후 대기 복귀')
+                      help='대기 → 확인 위치에서 요청 물체의 A/B 상자 선택 → 파지 → 전달 → 대기 복귀')
     mode.add_argument('--navigation-check-b', action='store_true',
                       help='명시적 서비스 요청으로 대기 → 확인 → 픽업 B 주행만 시험')
     marker_mode = parser.add_mutually_exclusive_group()
@@ -1162,7 +1162,7 @@ def main():
                     elif args.assume_observation:
                         report('이번 시험은 등록된 확인 위치로 초기화합니다.')
                     elif args.a_delivery_roundtrip:
-                        report('A 왕복: 사용자가 맞춘 대기 위치·방향으로 AMCL을 초기화합니다.')
+                        report('A/B 왕복: 사용자가 맞춘 대기 위치·방향으로 AMCL을 초기화합니다.')
                     else:
                         report('정지 라이다로 등록된 출발 위치를 확인합니다.')
                     seed = prepare_pickup(directory, auto_delivery=args.auto_delivery,

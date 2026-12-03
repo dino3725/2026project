@@ -924,7 +924,7 @@ def test_voice_a_entry_reroutes_from_current_pose_without_replaying_staging(monk
     if result == 'cancelled':
         advance.side_effect = trial.OperationCancelled()
         with pytest.raises(trial.OperationCancelled):
-            trial.approach_registered_a(node, 3, pickup_control.ParkingReplan)
+            trial.approach_registered_box(node, 3, pickup_control.ParkingReplan, 23)
         assert node._drive_to_waypoint.call_count == 1
         return
     if result == 'interrupted':
@@ -932,7 +932,7 @@ def test_voice_a_entry_reroutes_from_current_pose_without_replaying_staging(monk
             node._check_parked_drive.return_value = (.14, 0., 0.)
             raise pickup_control.ParkingReplan()
         advance.side_effect = pause
-    assert trial.approach_registered_a(node, 3, pickup_control.ParkingReplan) == (result == 'clear')
+    assert trial.approach_registered_box(node, 3, pickup_control.ParkingReplan, 23) == (result == 'clear')
     assert node._drive_to_waypoint.call_args_list[0].args == (3, stage, stage)
     assert advance.call_count == int(result in ('clear', 'interrupted'))
     if result != 'clear':
@@ -952,7 +952,7 @@ def test_supervised_marker_entry_uses_map_goal_and_respects_cancellation(monkeyp
     marker_result = {'arrived': True, 'replan': trial.StagingUnavailable(), 'cancelled': False}
     node._drive_to_waypoint.side_effect = [True, marker_result[result], True]
     monkeypatch.setattr(trial, 'observe', Mock(return_value=(.44, 0., math.pi)))
-    assert trial.approach_registered_a(node, 3, pickup_control.ParkingReplan) == (result != 'cancelled')
+    assert trial.approach_registered_box(node, 3, pickup_control.ParkingReplan, 23) == (result != 'cancelled')
     node._parking_scene.assert_not_called()
     assert node._drive_to_waypoint.call_args_list[1].args[2] == pytest.approx((1., 2.28, math.pi / 2))
     assert node._drive_to_waypoint.call_count == (3 if result == 'replan' else 2)
@@ -983,12 +983,15 @@ def test_a_entry_distinct_blocked_grids_trigger_replan_before_wheel_command():
 
 
 @pytest.mark.parametrize('arrives', [True, False])
-def test_a_route_picks_only_after_nav2_fallback_arrives(monkeypatch, arrives):
+@pytest.mark.parametrize('marker', [23, 24])
+def test_roundtrip_picks_only_after_selected_box_fallback_arrives(monkeypatch, arrives, marker):
     import b_view_comparison as trial
 
-    node = Mock(voice_roundtrip=True, marker_pick_site='a', start_at_observation=True,
-                resume_a_final=False, view_stage_start=None, pickup=(.3, 0., 0.))
-    node._observe_box_at_stop.return_value = 23
+    sites = {23: ((.3, 0., 0.), None), 24: ((.3, .5, 0.), None)}
+    node = Mock(voice_roundtrip=True, supervised_a_roundtrip=True, start_at_observation=True,
+                resume_a_final=False, view_stage_start=None, box_sites=sites, _lock=RLock())
+    node._select_box.side_effect = lambda marker_id: PickupControl._select_box(node, marker_id)
+    node._observe_box_at_stop.return_value = marker
     node._check_parked_drive.return_value = (0., 0., 0.)
     node._drive_to_waypoint.side_effect = [trial.StagingUnavailable(), arrives]
     read = Mock(side_effect=trial.MarkerUnavailable())
@@ -998,9 +1001,9 @@ def test_a_route_picks_only_after_nav2_fallback_arrives(monkeypatch, arrives):
     monkeypatch.setattr(trial, 'set_camera_depth', Mock())
     trial.run_comparison(node, 8, pickup_control.ParkingReplan)
     assert node._drive_to_waypoint.call_args_list[0].kwargs['optional_staging']
-    assert node._drive_to_waypoint.call_args.args[2] == node.pickup
+    assert node._drive_to_waypoint.call_args.args[2] == sites[marker][0]
     assert bool(pick.call_count) == arrives
-    assert read.call_count == 1
+    read.assert_called_once_with(node, 8, marker, retry=False)
 
 
 @pytest.mark.parametrize('status,error', [
@@ -1099,6 +1102,62 @@ def test_requested_vaseline_from_box_service_to_pick(monkeypatch):
     trial.observe_at_pickup(node, 1)
     pick.assert_called_once_with(node, 1)
     assert node.current_target_class == 'vaseline'
+
+
+def test_roundtrip_selects_box_afresh_and_uses_its_marker_until_pick(monkeypatch):
+    import b_view_comparison as trial
+
+    node = object.__new__(PickupControl)
+    a, b = (3.07, 2.72, 1.61), (3.58, 2.81, 1.61)
+    node.__dict__.update(
+        _lock=RLock(), _ensure_active=Mock(), supervised_a_roundtrip=True, voice_roundtrip=True,
+        start_at_observation=False, view_stage_start=None, resume_a_final=False, marker_pick_site='a',
+        auto_delivery=True, b_marker_pick=True, b_view_comparison=True, auto_pickup_b=False,
+        waiting=(1.51, .18, 0.), observation=(3.39, 2.07, 1.60), pickup=a,
+        box_sites={23: (a, None), 24: (b, None)}, box_clients={'coke': Mock(), 'vaseline': Mock()},
+        _wait_future=Mock(), _sleep_cancelable=Mock(), recognition_settle=.5, tree='short_trial.xml',
+        pickup_approach_tree='pickup_b_approach.xml', _lock_navigation=Mock(), _publish_target=Mock(),
+        _set_state=Mock(), get_logger=Mock())
+    monkeypatch.setattr(trial, 'set_camera_depth', Mock())
+    pick = Mock()
+    monkeypatch.setattr(ControlNode, '_recognition_pick_sequence', pick)
+
+    for target, marker, site, ref in [('vaseline', 24, b, trial.B_MARKER_REFERENCE),
+                                      ('vaseline', 23, a, trial.A_MARKER_REFERENCE),
+                                      ('coke', 24, b, trial.B_MARKER_REFERENCE)]:
+        node.current_target_class = target
+        current = node.waiting
+        labels = []
+        inconclusive = SimpleNamespace(success=False, message='No consensus: []')
+        node._wait_future.side_effect = [inconclusive, SimpleNamespace(success=True, message=str(marker))]
+
+        def drive(op, origin, goal, *, waypoint_label, behavior_tree, **kwargs):
+            nonlocal current
+            if waypoint_label == 'observation':
+                assert behavior_tree == 'observation_transit.xml'
+            else:
+                assert node.box_clients[target].call_async.call_count == 2
+                assert node.pickup == site
+            labels.append(waypoint_label)
+            current = goal
+            return True
+
+        def observe(robot, op, marker_id, *, retry):
+            assert marker_id == marker
+            return trial.compose(trial.relative_pose(current, site), ref)
+
+        node._drive_to_waypoint = drive
+        node._parking_odom = lambda: current
+        node._check_parked_drive = lambda op: current
+        node.box_clients[target].reset_mock()
+        monkeypatch.setattr(trial, 'observe', observe)
+        trial.run_comparison(node, 17, pickup_control.ParkingReplan)
+        label = 'A' if marker == 23 else 'B'
+        assert labels == ['observation', f'{label} staging', f'{label} marker parking']
+        assert node.aligned_pickup == pytest.approx(site)
+        assert node.marker_id == marker and node.current_target_class == target
+        pick.assert_called_once_with(node, 17)
+        pick.reset_mock()
 
 
 def test_delayed_vaseline_departure_preserves_target_until_feedback():

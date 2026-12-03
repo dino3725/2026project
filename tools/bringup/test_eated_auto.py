@@ -379,6 +379,8 @@ def test_a_delivery_roundtrip_includes_delivery_and_regular_recognition(tmp_path
     cfg = yaml.safe_load((tmp_path / 'pickup_control.yaml').read_text())['control_node']['ros__parameters']
     assert cfg['supervised_a_roundtrip'] and cfg['voice_roundtrip'] and cfg['auto_delivery']
     assert not cfg['start_at_observation']
+    assert cfg['pickup_xy_yaw'] == [sites['pickup_a'][k] for k in ('x', 'y', 'yaw')]
+    assert cfg['pickup_b_xy_yaw'] == [sites['pickup_b'][k] for k in ('x', 'y', 'yaw')]
     assert cfg['delivery_xy_yaw'] == [sites['delivery'][k] for k in ('x', 'y', 'yaw')]
     assert cfg['home_nav_footprint'] and 'recognition_pose_deg' not in cfg
     nav = yaml.safe_load((tmp_path / 'pickup_nav2.yaml').read_text())

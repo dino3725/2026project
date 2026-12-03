@@ -208,6 +208,9 @@ class PickupControl(ControlNode):
                               24: (self._waypoint('pickup_b'), Path(b_file))}
             self.create_service(Trigger, '/navigation/check_pickup_references',
                                 self.check_pickup_references, callback_group=self.callback_group)
+        elif self.supervised_a_roundtrip:
+            # This route uses the marker offsets in b_view_comparison, without reference files.
+            self.box_sites = {23: (self.pickup, None), 24: (self._waypoint('pickup_b'), None)}
         if self.auto_pickup_b:
             self.observation = self._waypoint('observation')
         if self.observe_boxes or self.auto_pickup_b or self.b_view_comparison:
@@ -220,6 +223,7 @@ class PickupControl(ControlNode):
     def _select_box(self, marker_id):
         self.pickup, self.marker_file = self.box_sites[marker_id]
         self.marker_id = marker_id
+        self.marker_pick_site = 'a' if marker_id == 23 else 'b'
 
     def _configure_marker_observer(self):
         from pickup_marker import MarkerObserver
