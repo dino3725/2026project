@@ -826,6 +826,12 @@ class VisionNode(Node):
         target_class: str,
     ) -> Optional[Detection]:
         """Run YOLO once and select the strongest requested-class box."""
+        return select_target_detection(
+            self._predict_detections(rgb_image, target_class),
+            target_class, self.confidence_threshold)
+
+    def _predict_detections(self, rgb_image, target_class):
+        """Return detections in coordinates of the supplied image."""
         prediction = self.model.predict(
             source=rgb_image,
             conf=self.confidence_threshold,
@@ -853,11 +859,7 @@ class VisionNode(Node):
                         y2=float(coordinates[3]),
                     )
                 )
-        return select_target_detection(
-            detections,
-            target_class,
-            self.confidence_threshold,
-        )
+        return detections
 
     def transform_point_to_base(
         self,

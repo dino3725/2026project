@@ -18,6 +18,9 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, Float32, String
+from std_srvs.srv import Trigger
+
+from vision_pkg.box_observation import box_decision, observe_frame
 
 from vision_pkg.vision_node import FrameObservation
 from vision_pkg.vision_node import VisionNode
@@ -46,6 +49,8 @@ class VisionNode2(VisionNode):
         self._overlay_lock = threading.Lock()
         self._overlay_snapshot: Optional[OverlaySnapshot] = None
         self._display_lock = threading.Lock()
+        self._box_frame_condition = threading.Condition()
+        self._box_rgb = None
         self._latest_display_image: Optional[np.ndarray] = None
         self._last_display_publish_at = 0.0
         self._display_frame_count = 0
@@ -64,6 +69,8 @@ class VisionNode2(VisionNode):
         self._countdown_updated_at = 0.0
 
         super().__init__()
+        self.create_service(Trigger, '/vision/observe_coke_box', self.observe_coke_box,
+                            callback_group=self.callback_group)
 
         # Image streams should not wait for reliable delivery. Replacing the
         # original publisher with sensor-data QoS keeps slow viewers from
@@ -111,6 +118,50 @@ class VisionNode2(VisionNode):
             f'publish_rate={self.debug_display_rate_hz:.1f} Hz, '
             f'window={self.show_debug_window}. YOLO remains on-demand.'
         )
+
+    def observe_coke_box(self, request, response):
+        """Vote on fresh, distinct exposures without reserving the arm or wheels."""
+        with self._state_lock:
+            if self._goal_reserved:
+                response.message = 'Vision is busy'
+                return response
+            self._goal_reserved = True
+        try:
+            self._ensure_inference_warmed_up('coke')
+            with self._box_frame_condition:
+                previous = self._box_rgb
+            deadline = time.monotonic() + 10.
+            last_stamp = (0, 0)
+            votes, methods = [], []
+
+            def detect(image):
+                return [d for d in self._predict_detections(image, 'coke')
+                        if d.class_name == 'coke']
+
+            while rclpy.ok() and time.monotonic() < deadline and len(votes) < 6:
+                with self._box_frame_condition:
+                    if not self._box_frame_condition.wait_for(
+                            lambda: self._box_rgb is not previous, timeout=.2):
+                        continue
+                    previous = rgb = self._box_rgb
+                stamp = (rgb.header.stamp.sec, rgb.header.stamp.nanosec)
+                if stamp <= last_stamp or self._validate_frame_age(rgb):
+                    continue
+                last_stamp = stamp
+                image = self.bridge.imgmsg_to_cv2(rgb, desired_encoding='bgr8')
+                marker, method = observe_frame(image, detect)
+                votes.append(marker or method)
+                methods.append(method)
+            selected = box_decision(votes)
+            self.get_logger().info(f'Observation box votes={votes}, methods={methods}')
+            response.success = selected is not None
+            response.message = str(selected) if response.success else f'No consensus: {votes}'
+        except Exception as exc:
+            response.message = f'Box observation failed: {exc}'
+            self.get_logger().error(response.message)
+        finally:
+            self.reset_recognition_state()
+        return response
 
     def _declare_parameters(self) -> None:
         super()._declare_parameters()
@@ -229,9 +280,15 @@ class VisionNode2(VisionNode):
 
     def live_rgb_callback(self, rgb_msg: Image) -> None:
         """Publish and stage the newest RGB image at the display frame rate."""
+        with self._box_frame_condition:
+            self._box_rgb = rgb_msg
+            self._box_frame_condition.notify_all()
         now = time.monotonic()
         minimum_interval = 1.0 / self.debug_display_rate_hz
         if now - self._last_display_publish_at < minimum_interval:
+            return
+        if (not (self.show_debug_window and self._window_available)
+                and self.debug_image_publisher.get_subscription_count() == 0):
             return
         self._last_display_publish_at = now
 

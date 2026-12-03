@@ -50,6 +50,7 @@ def test_detection_uses_configured_image_size(module, target):
         inference_tensor_size=(736, 1280),
         tissue_inference_tensor_size=(640, 640),
     )
+    node._predict_detections = module.VisionNode._predict_detections.__get__(node)
     frame = np.zeros((720, 1280, 3), dtype=np.uint8)
 
     assert module.VisionNode.find_target_detection(node, frame, target) is None
