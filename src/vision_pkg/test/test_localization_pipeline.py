@@ -4,7 +4,7 @@ import importlib
 import sys
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -87,6 +87,41 @@ def test_frontend_warms_after_each_image_size_switch(module, monkeypatch):
         frontend.VisionNode2._ensure_inference_warmed_up(node, 'tissue')
         assert predict.call_count == 3
         assert predict.call_args.kwargs['imgsz'] == (640, 640)
+    finally:
+        sys.modules.pop('vision_pkg.vision_node2', None)
+
+
+@pytest.mark.parametrize('target,marker', [('vaseline', 23), ('coke', 24)])
+def test_box_service_votes_only_for_requested_object(module, monkeypatch, target, marker):
+    """Identify the requested object's marker when both objects are visible."""
+    from vision_pkg import box_observation
+
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace())
+    frontend = importlib.import_module('vision_pkg.vision_node2')
+    monkeypatch.setattr(frontend.rclpy, 'ok', lambda: True)
+    monkeypatch.setattr(box_observation, 'box_regions', lambda _: {
+        23: (0, 0, 40, 50), 24: (50, 0, 90, 50)})
+    detections = [Detection('vaseline', .9, 10, 10, 20, 30),
+                  Detection('coke', .95, 60, 10, 70, 30)]
+    node = SimpleNamespace(
+        _state_lock=threading.Lock(), _goal_reserved=False, _box_rgb=None,
+        _box_frame_condition=MagicMock(), _validate_frame_age=lambda _: False,
+        _ensure_inference_warmed_up=Mock(), _predict_detections=Mock(return_value=detections),
+        bridge=Mock(), reset_recognition_state=Mock(), get_logger=Mock())
+    stamps = iter(range(1, 7))
+
+    def receive_frame(condition, timeout):
+        node._box_rgb = SimpleNamespace(header=SimpleNamespace(
+            stamp=SimpleNamespace(sec=1, nanosec=next(stamps))))
+        return condition()
+
+    node._box_frame_condition.wait_for.side_effect = receive_frame
+    try:
+        reply = frontend.VisionNode2.observe_target_box(
+            node, target, None, SimpleNamespace(success=False, message=''))
+        assert reply.success and reply.message == str(marker)
+        node._ensure_inference_warmed_up.assert_called_once_with(target)
+        assert [c.args[1] for c in node._predict_detections.call_args_list] == [target] * 6
     finally:
         sys.modules.pop('vision_pkg.vision_node2', None)
 

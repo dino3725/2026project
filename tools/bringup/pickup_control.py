@@ -211,8 +211,11 @@ class PickupControl(ControlNode):
         if self.auto_pickup_b:
             self.observation = self._waypoint('observation')
         if self.observe_boxes or self.auto_pickup_b or self.b_view_comparison:
-            self.box_client = self.create_client(Trigger, '/vision/observe_coke_box',
-                                                 callback_group=self.callback_group)
+            targets = ('coke', 'vaseline') if self.supervised_a_roundtrip else ('coke',)
+            self.box_clients = {
+                target: self.create_client(Trigger, f'/vision/observe_{target}_box',
+                                           callback_group=self.callback_group)
+                for target in targets}
 
     def _select_box(self, marker_id):
         self.pickup, self.marker_file = self.box_sites[marker_id]
@@ -447,7 +450,7 @@ class PickupControl(ControlNode):
                 f'(limit {math.degrees(heading):.1f})')
 
     def command_callback(self, message):
-        """Keep this delivery profile scoped to the tested can geometry."""
+        """Dispatch fetch requests supported by the active route."""
         action = message.action.strip().lower()
         target = message.target_class.strip().lower()
         if self.mapping_only and action == 'fetch':
@@ -457,10 +460,11 @@ class PickupControl(ControlNode):
             self._publish_command_status(False, action, target, 'Use /navigation/start_a_backup_trial')
             return
         if self.voice_roundtrip and action == 'fetch':
-            if target != 'coke':
-                self._publish_command_status(False, action, target, 'This route accepts coke only')
+            if target not in self.box_clients:
+                allowed = ', '.join(self.box_clients)
+                self._publish_command_status(False, action, target, f'This route accepts: {allowed}')
                 return
-            accepted, reason = self._start_checked_route()
+            accepted, reason = self._start_checked_route(target)
             self._publish_command_status(accepted, action, target, reason)
             return
         if (self.navigation_check_b or self.empty_roundtrip) and action == 'fetch':
@@ -489,11 +493,13 @@ class PickupControl(ControlNode):
         response.success, response.message = self._start_checked_route()
         return response
 
-    def _start_checked_route(self):
+    def _start_checked_route(self, target='coke'):
         """Claim the stationary base and start one worker, atomically."""
         with self._lock:
             if self.state != TaskState.IDLE:
                 return False, 'Controller must be IDLE'
+            worker = self._empty_roundtrip_sequence if self.empty_roundtrip else self._check_route_b_sequence
+            reason = 'Guarded navigation route started'
             try:
                 origin = self.observation if self.start_at_observation else self.waiting
                 if self.assume_observation or self.supervised_a_roundtrip:
@@ -512,16 +518,17 @@ class PickupControl(ControlNode):
                     'Robot pose is outside the waypoint tolerance', 'Robot must be stationary'))
                 if not self.voice_roundtrip or not can_wait:
                     return False, str(exc)
-                self._set_manual_drive(False, force=True)
-                self._set_state(TaskState.DRIVE_TO_PICKUP)
-                self._start_operation(self._wait_for_route_start)
-                reason = 'stationary feedback' if self.supervised_a_roundtrip else 'the registered start'
-                return True, f'Waiting at rest for {reason}: {exc}'
+                worker = self._wait_for_route_start
+                feedback = 'stationary feedback' if self.supervised_a_roundtrip else 'the registered start'
+                reason = f'Waiting at rest for {feedback}: {exc}'
+            if self.voice_roundtrip:
+                self.current_target_class = target
+                self.last_object_point = None
+                self._publish_target()
             self._set_manual_drive(False, force=True)
             self._set_state(TaskState.DRIVE_TO_PICKUP)
-            self._start_operation(self._empty_roundtrip_sequence if self.empty_roundtrip
-                                  else self._check_route_b_sequence)
-            return True, 'Guarded navigation route started'
+            self._start_operation(worker)
+            return True, reason
 
     def _wait_for_route_start(self, op):
         origin = self.observation if self.start_at_observation else self.waiting
@@ -1026,8 +1033,10 @@ class PickupControl(ControlNode):
 
     def _observe_box_at_stop(self, operation_id):
         """Try the parked HOME view, then a stationary marker view if inconclusive."""
+        target = self.current_target_class if self.supervised_a_roundtrip else 'coke'
+        client = self.box_clients[target]
         deadline = time.monotonic() + 5.
-        while not self.box_client.service_is_ready():
+        while not client.service_is_ready():
             if time.monotonic() >= deadline:
                 raise RuntimeError('Box observation service unavailable')
             self._sleep_cancelable(.1, operation_id)
@@ -1040,17 +1049,17 @@ class PickupControl(ControlNode):
                 self._move_marker_arm(self.marker_view_pose, operation_id, 'MARKER_VIEW')
             self._sleep_cancelable(self.recognition_settle, operation_id)
             self._ensure_active(operation_id)
-            future = self.box_client.call_async(Trigger.Request())
+            future = client.call_async(Trigger.Request())
             reply = self._wait_future(future, operation_id, 'box observation', 65.)
             if tilted:
                 self._move_marker_arm(self.home_pose, operation_id, 'HOME')
             if reply.success and reply.message in ('23', '24'):
-                self.get_logger().info(f'Observed coke at marker {reply.message}')
+                self.get_logger().info(f'Observed {target} at marker {reply.message}')
                 return int(reply.message)
             if reply.success or not reply.message.startswith('No consensus:'):
                 raise RuntimeError(reply.message)
             self.get_logger().warn(reply.message)
-        raise RuntimeError('Could not identify the coke box from the observation position')
+        raise RuntimeError(f'Could not identify the {target} box from the observation position')
 
     def _marker_reference(self):
         return self._read_marker_reference(self.marker_id, self.pickup, self.marker_file)
@@ -1264,7 +1273,7 @@ class PickupControl(ControlNode):
             except RuntimeError as exc:
                 if not self.voice_roundtrip or 'recognition timed out' not in str(exc).lower():
                     raise
-                self.get_logger().warn(f'Reobserving coke with parked arm: {exc}')
+                self.get_logger().warn(f'Reobserving {self.current_target_class} with parked arm: {exc}')
                 self._sleep_cancelable(.5, operation_id)
         if not self.observe_boxes:
             return result
@@ -1363,7 +1372,9 @@ class PickupControl(ControlNode):
         departure = {'turn_before_departure': True}
         if self.auto_delivery and self.b_marker_pick:
             self._set_route_footprint(operation_id, carrying=False)
-            departure = {'behavior_tree': str(Path(self.tree).with_name('observation_transit.xml'))}
+            return_tree = 'waiting_return.xml' if self.supervised_a_roundtrip else 'observation_transit.xml'
+            departure = {'behavior_tree': str(Path(self.tree).with_name(return_tree)),
+                         'position_only': self.supervised_a_roundtrip}
         if self.auto_delivery and not self._drive_to_waypoint(
                 operation_id, self.delivery, self.waiting, carrying=False,
                 waypoint_label='waiting', **departure):
@@ -1496,8 +1507,9 @@ class PickupControl(ControlNode):
                 self._turn_for_departure(operation_id, goal.pose, start, label)
                 goal.pose.header.stamp = self.get_clock().now().to_msg()
             if self.voice_roundtrip and not alignment:
+                short_leg = optional_staging or (position_only and waypoint_label != 'waiting')
                 actual = self._navigate_roundtrip(operation_id, goal, label,
-                                                  45. if position_only or optional_staging else 180., destination,
+                                                  45. if short_leg else 180., destination,
                                                   math.pi if position_only else .18,
                                                   optional_staging=optional_staging)
                 self._report_waypoint_stop(label, actual, destination)

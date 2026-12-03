@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass
+from functools import partial
 from typing import Optional
 
 import cv2
@@ -69,8 +70,10 @@ class VisionNode2(VisionNode):
         self._countdown_updated_at = 0.0
 
         super().__init__()
-        self.create_service(Trigger, '/vision/observe_coke_box', self.observe_coke_box,
-                            callback_group=self.callback_group)
+        for target in ('coke', 'vaseline'):
+            self.create_service(
+                Trigger, f'/vision/observe_{target}_box', partial(self.observe_target_box, target),
+                callback_group=self.callback_group)
 
         # Image streams should not wait for reliable delivery. Replacing the
         # original publisher with sensor-data QoS keeps slow viewers from
@@ -119,7 +122,7 @@ class VisionNode2(VisionNode):
             f'window={self.show_debug_window}. YOLO remains on-demand.'
         )
 
-    def observe_coke_box(self, request, response):
+    def observe_target_box(self, target, request, response):
         """Vote on fresh, distinct exposures without reserving the arm or wheels."""
         with self._state_lock:
             if self._goal_reserved:
@@ -127,7 +130,7 @@ class VisionNode2(VisionNode):
                 return response
             self._goal_reserved = True
         try:
-            self._ensure_inference_warmed_up('coke')
+            self._ensure_inference_warmed_up(target)
             with self._box_frame_condition:
                 previous = self._box_rgb
             deadline = time.monotonic() + 10.
@@ -135,8 +138,8 @@ class VisionNode2(VisionNode):
             votes, methods = [], []
 
             def detect(image):
-                return [d for d in self._predict_detections(image, 'coke')
-                        if d.class_name == 'coke']
+                return [d for d in self._predict_detections(image, target)
+                        if d.class_name == target]
 
             while rclpy.ok() and time.monotonic() < deadline and len(votes) < 6:
                 with self._box_frame_condition:
@@ -153,7 +156,7 @@ class VisionNode2(VisionNode):
                 votes.append(marker or method)
                 methods.append(method)
             selected = box_decision(votes)
-            self.get_logger().info(f'Observation box votes={votes}, methods={methods}')
+            self.get_logger().info(f'Observation {target} box votes={votes}, methods={methods}')
             response.success = selected is not None
             response.message = str(selected) if response.success else f'No consensus: {votes}'
         except Exception as exc:

@@ -271,7 +271,8 @@ def approach_registered_a(node, op, interrupted):
 def observe_at_pickup(node, op):
     node._lock_navigation()
     set_camera_depth(node, op, True)
-    node.current_target_class = 'coke'
+    if not node.supervised_a_roundtrip:
+        node.current_target_class = 'coke'
     node._publish_target()
     if node.b_marker_pick:
         if node.auto_delivery:
@@ -369,7 +370,7 @@ def run_comparison(node, op, interrupted):
         marker_id = node._observe_box_at_stop(op)
         if marker_id == expected or not getattr(node, 'voice_roundtrip', False):
             break
-        node.get_logger().warn(f'Waiting for coke at A; observed ID {marker_id}')
+        node.get_logger().warn(f'Waiting for {node.current_target_class} at A; observed ID {marker_id}')
         node._sleep_cancelable(1., op)
     if marker_id != expected:
         node.get_logger().warn(f'Pickup paused: coke at marker {marker_id}, requested {expected}')

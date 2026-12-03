@@ -324,7 +324,8 @@ def test_observation_retries_from_existing_pose_and_folds_before_drive(second):
     inconclusive = SimpleNamespace(success=False, message='No consensus: []')
     final = SimpleNamespace(success=second == '24', message=second)
     robot = SimpleNamespace(
-        auto_pickup_b=False, b_view_comparison=False, box_client=Mock(), _wait_future=Mock(side_effect=[inconclusive, final]),
+        auto_pickup_b=False, b_view_comparison=False, supervised_a_roundtrip=False,
+        box_clients={'coke': Mock()}, _wait_future=Mock(side_effect=[inconclusive, final]),
         _sleep_cancelable=Mock(), _ensure_active=Mock(), get_logger=Mock(),
         _move_marker_arm=Mock(), recognition_settle=.5, marker_view_pose='view', home_pose='home')
     if final.success:
@@ -362,17 +363,21 @@ def test_local_alignment_turns_and_only_drives_forward(direction):
 
 
 @pytest.mark.parametrize('arrived', [False, True])
-@pytest.mark.parametrize('marker_pick', [False, True])
-def test_real_handoff_finishes_only_after_return_to_waiting(arrived, marker_pick):
+@pytest.mark.parametrize('marker_pick,supervised', [(False, False), (True, False), (True, True)])
+def test_real_handoff_finishes_only_after_return_to_waiting(arrived, marker_pick, supervised):
     robot = object.__new__(PickupControl)
     robot.auto_delivery, robot.delivery, robot.waiting = True, 'del', 'wait'
     robot.tree = 'short_trial.xml'
     robot.b_marker_pick = marker_pick
+    robot.supervised_a_roundtrip = supervised
     robot._set_route_footprint = Mock()
     robot._drive_to_waypoint = Mock(return_value=arrived)
     robot._finish_task = Mock()
     robot._after_release_home(4)
-    departure = {'behavior_tree': 'observation_transit.xml'} if marker_pick else {'turn_before_departure': True}
+    departure = {'turn_before_departure': True}
+    if marker_pick:
+        departure = {'behavior_tree': 'waiting_return.xml' if supervised else 'observation_transit.xml',
+                     'position_only': supervised}
     robot._drive_to_waypoint.assert_called_once_with(
         4, 'del', 'wait', carrying=False, waypoint_label='waiting', **departure)
     assert robot._finish_task.called == arrived
@@ -844,7 +849,8 @@ def test_marker_pick_after_parking_uses_normal_recognition_and_locks_cargo():
     from b_view_comparison import observe_at_pickup
     from unittest.mock import patch
 
-    node = SimpleNamespace(marker_pick_site='b', b_marker_pick=True, auto_delivery=False, auto_pickup_b=False, _lock=RLock(),
+    node = SimpleNamespace(marker_pick_site='b', b_marker_pick=True, supervised_a_roundtrip=False,
+                           auto_delivery=False, auto_pickup_b=False, _lock=RLock(),
                            _lock_navigation=Mock(), _publish_target=Mock(),
                            _set_state=Mock(), _ensure_active=Mock(), _set_manual_drive=Mock(),
                            get_logger=Mock())
@@ -1043,13 +1049,16 @@ def test_live_scan_checks_swept_rear_corner_and_allows_clear_turn():
 
 @pytest.mark.parametrize('target,enabled,supervised,expected', [
     (' coke ', True, False, True), ('coke', True, True, True),
+    (' Vaseline ', True, True, True), ('vaseline', True, False, False),
     ('airpod', True, True, False), ('coke', False, False, False),
 ])
-def test_voice_roundtrip_requires_waiting_mode_coke_and_idle(target, enabled, supervised, expected):
+def test_voice_roundtrip_claims_requested_target_only_in_idle(target, enabled, supervised, expected):
     robot = object.__new__(PickupControl)
     robot.__dict__.update(
         mapping_only=False, navigation_check_b=True, empty_roundtrip=False,
         voice_roundtrip=enabled, supervised_a_roundtrip=supervised, _lock=RLock(), state=TaskState.IDLE,
+        box_clients={'coke': Mock(), 'vaseline': Mock()} if supervised else {'coke': Mock()},
+        _publish_target=Mock(),
         waiting=(1., 2., .3), start_at_observation=False, assume_observation=False,
         view_stage_start=None, resume_b_parking=False, _check_drive=Mock(return_value=(1., 2., .3)),
         _require_pose=Mock(), stopped_since=0., _set_manual_drive=Mock(),
@@ -1066,11 +1075,66 @@ def test_voice_roundtrip_requires_waiting_mode_coke_and_idle(target, enabled, su
         else:
             robot._require_pose.assert_called_once_with(robot.waiting, robot.waiting, .15, .20)
         robot._start_operation.assert_called_once_with(robot._check_route_b_sequence)
-        robot.command_callback(message)
+        assert robot.current_target_class == target.strip().lower()
+        robot.command_callback(SimpleNamespace(action='fetch', target_class='coke'))
         assert robot._publish_command_status.call_args.args[0] is False
         assert robot._start_operation.call_count == 1
+        assert robot.current_target_class == target.strip().lower()
     else:
         robot._start_operation.assert_not_called()
+
+
+def test_requested_vaseline_from_box_service_to_pick(monkeypatch):
+    import b_view_comparison as trial
+
+    node = Mock(supervised_a_roundtrip=True, voice_roundtrip=True, current_target_class='vaseline',
+                box_clients={'coke': Mock(), 'vaseline': Mock()}, b_marker_pick=True)
+    node._wait_future.return_value = SimpleNamespace(success=True, message='23')
+    assert PickupControl._observe_box_at_stop(node, 1) == 23
+    node.box_clients['vaseline'].call_async.assert_called_once()
+    node.box_clients['coke'].call_async.assert_not_called()
+    monkeypatch.setattr(trial, 'set_camera_depth', Mock())
+    pick = Mock()
+    monkeypatch.setattr(ControlNode, '_recognition_pick_sequence', pick)
+    trial.observe_at_pickup(node, 1)
+    pick.assert_called_once_with(node, 1)
+    assert node.current_target_class == 'vaseline'
+
+
+def test_delayed_vaseline_departure_preserves_target_until_feedback():
+    robot = object.__new__(PickupControl)
+    robot.__dict__.update(
+        voice_roundtrip=True, supervised_a_roundtrip=True, state=TaskState.IDLE,
+        start_at_observation=False, waiting=(0., 0., 0.), assume_observation=False,
+        empty_roundtrip=False, _lock=RLock(), _set_state=Mock(), _publish_target=Mock(),
+        _check_drive=Mock(side_effect=pickup_control.FeedbackPending('waiting for odometry')),
+        _set_manual_drive=Mock(), _start_operation=Mock(), _wait_transit_pose=Mock(),
+        _check_route_b_sequence=Mock())
+    accepted, _ = robot._start_checked_route('vaseline')
+    assert accepted
+    robot._start_operation.assert_called_once_with(robot._wait_for_route_start)
+    robot._wait_for_route_start(2)
+    robot._check_route_b_sequence.assert_called_once_with(2)
+    assert robot.current_target_class == 'vaseline'
+
+
+def test_waiting_return_accepts_opposite_yaw_after_stopped_feedback():
+    node = object.__new__(PickupControl)
+    goal = (1., 2., 0.)
+    stopped = (1.04, 2., math.pi)
+    node.__dict__.update(
+        _lock=RLock(), voice_roundtrip=True, tree='short_trial.xml',
+        _set_state=Mock(), _wait_for_server=Mock(), _sleep_cancelable=Mock(), navigator=Mock(),
+        get_clock=Mock(), stopped_since=0., _ensure_active=Mock(), _lock_navigation=Mock(),
+        _report_waypoint_stop=Mock(), _wait_transit_pose=Mock(return_value=stopped),
+        _send_goal=Mock(), _wait_result=Mock(side_effect=[SimpleNamespace(status=GoalStatus.STATUS_SUCCEEDED)]),
+        _check_drive=Mock(), _fail_operation=Mock())
+    node.get_clock().now().to_msg.return_value = Time()
+    assert node._drive_to_waypoint(1, stopped, goal, carrying=False, waypoint_label='waiting',
+                                   behavior_tree='waiting_return.xml', position_only=True)
+    node._send_goal.assert_called_once()
+    assert node._wait_result.call_args.kwargs['timeout'] == 190.
+    node._report_waypoint_stop.assert_called_once_with('waiting', stopped, goal)
 
 
 def test_voice_stop_during_roundtrip_still_cancels():
