@@ -60,7 +60,8 @@ class Trial(ControlNode):
         self.create_subscription(LaserScan, '/scan', self.scan, qos_profile_sensor_data)
         self.create_subscription(Odometry, '/odom', self.odom, qos_profile_sensor_data)
         self.create_timer(.05, self.guard)
-        service = '/navigation/start_corridor_trial' if self.route else '/navigation/start_short_trial'
+        service = ('/navigation/start_corridor_trial' if self.route
+                   else '/navigation/start_short_trial')
         self.create_service(Trigger, service, self.start)
 
     def odom(self, msg):
@@ -103,7 +104,9 @@ class Trial(ControlNode):
                 elif self.route:
                     try:
                         tf = self.tf_buffer.lookup_transform('map', 'base_link', Time())
-                        age = (self.get_clock().now() - Time.from_msg(tf.header.stamp)).nanoseconds / 1e9
+                        age = (
+                            self.get_clock().now() - Time.from_msg(tf.header.stamp)
+                        ).nanoseconds / 1e9
                         point = tf.transform.translation
                         offset = min(math.dist((point.x, point.y), p) for p in self.route[0])
                         if not -1.2 <= age <= .5 or not offset <= .18:
@@ -126,7 +129,8 @@ class Trial(ControlNode):
         with self._lock:
             if (self.spent or self.state != TaskState.IDLE or not self.fresh()
                     or not self.navigator.server_is_ready()):
-                response.message = 'Requires ready Nav2, HOME, neutral fresh inputs and unused trial'
+                response.message = (
+                    'Requires ready Nav2, HOME, neutral fresh inputs and unused trial')
                 return response
             # Humble remaps graph queries too. Check the actual DDS wheel wire.
             info = self.get_publishers_info_by_topic('rt/cmd_vel', no_mangle=True)
@@ -190,7 +194,8 @@ class Trial(ControlNode):
                 self.moving = False
                 self._publish_zero_velocity()
                 self.get_logger().info(
-                    f'Nav2 status={result.status} success={result.status == GoalStatus.STATUS_SUCCEEDED} '
+                    f'Nav2 status={result.status} '
+                    f'success={result.status == GoalStatus.STATUS_SUCCEEDED} '
                     f'odom displacement={math.dist(self.start_xy, self.odom_xy):.3f}m')
         except OperationCancelled:
             return

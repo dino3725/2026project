@@ -161,8 +161,8 @@ def test_reviewed_route_validates_clearance_and_goal(tmp_path):
             load_route(file)
 
 
-@pytest.mark.parametrize('tree,controller', [('short_trial', 'FollowPath'),
-                                              ('pickup_b_approach', 'PickupApproach')])
+@pytest.mark.parametrize('tree,controller', [
+    ('short_trial', 'FollowPath'), ('pickup_b_approach', 'PickupApproach')])
 def test_travel_replans_with_a_bounded_stationary_retry(tree, controller):
     import xml.etree.ElementTree as ET
 
