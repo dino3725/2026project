@@ -43,6 +43,43 @@ def test_override_reaches_nested_config():
     assert config.classifier.timeout_seconds == 10.0
 
 
+def test_capture_parameters_reach_pipeline():
+    config = build_pipeline_config({
+        'capture.queue_capacity': 3, 'capture.max_fetch_age_seconds': 8.0,
+    })
+    assert config.queue_capacity == 3
+    assert config.max_fetch_age_seconds == 8.0
+
+
 def test_unknown_parameter_is_rejected():
     with pytest.raises(ValueError):
         build_pipeline_config({'vad.end_silence': 600})
+
+
+def test_audio_precision_default_and_override_preserve_disabled_mode():
+    assert build_pipeline_config({}).audio_stop.precision == 'fp32'
+    config = build_pipeline_config({'audio_stop.precision': 'int8'})
+    assert config.audio_stop.precision == 'int8'
+    assert config.audio_stop.mode == 'off'
+
+
+def test_phase_recheck_requires_explicit_selection():
+    assert not build_pipeline_config({}).audio_stop.recheck_phase_shifts
+    config = build_pipeline_config({'audio_stop.recheck_phase_shifts': True})
+    assert config.audio_stop.recheck_phase_shifts
+    assert config.audio_stop.mode == 'off'
+
+
+def test_recheck_gain_default_and_override():
+    assert build_pipeline_config({}).audio_stop.recheck_gain == 1.0
+    assert build_pipeline_config({'audio_stop.recheck_gain': 2.0}).audio_stop.recheck_gain == 2.0
+
+
+def test_diagnostic_overlay_is_nonpublishing_and_bounded():
+    path = CONFIG_PATH.with_name('audio_stop_diagnostic.yaml')
+    values = flatten(yaml.safe_load(path.read_text())['voice_command_node']['ros__parameters'])
+    assert values['publish_commands'] is False
+    config = build_pipeline_config(values)
+    assert config.continuous_recording_seconds == 300.0
+    assert config.audio_stop.mode == 'shadow'
+    assert config.audio_stop.recheck_gain == 2.0
